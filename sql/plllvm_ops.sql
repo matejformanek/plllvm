@@ -120,6 +120,8 @@ INSERT INTO op_cases (helper, a, b) VALUES
   ('int8_abs', '-5', NULL),
   ('int8_abs', '-9223372036854775808', NULL),
   ('int4_from_float8', '-2.5', NULL),
+  ('int4_from_float8', '1.5', NULL),
+  ('int8_from_float8', '2.5', NULL),
   ('int4_from_float8', '2147483647.5', NULL),
   ('int8_from_float8', '-0.5', NULL),
   ('int8_from_float8', '9223372036854775807', NULL),

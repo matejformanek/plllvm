@@ -1807,6 +1807,11 @@ def selftest():
         ["WARNING:  01000: w 4", "ERROR:  XX000: x"],          # fatal
         ["ERROR:  22003: integer out of range"],               # another depth
         ["WARNING:  01000: w 4", "WARNING:  01000: w 3", "ERROR:  22012: x"])), "err_replaced"
+    # --pgoptions reaches the sessions
+    a = argparse.Namespace(pgoptions="-c plllvm.ops=backend")
+    assert pgoptions(a, 2).endswith(" -c plllvm.pj_opt_level=2 -c plllvm.ops=backend")
+    assert pgoptions(argparse.Namespace(pgoptions=""), None, " -x") == \
+        "-c session_preload_libraries=plllvm -x"
     print("pj_fuzz: selftest ok")
 
 
@@ -2889,13 +2894,19 @@ def script(prog, lang, status=False):
     return o + CLEAN
 
 
+def pgoptions(args, opt=None, extra=""):
+    """The PGOPTIONS of a session: the preload, the opt level, --pgoptions."""
+    o = "-c session_preload_libraries=plllvm" + extra
+    if opt is not None:
+        o += " -c plllvm.pj_opt_level=%d" % opt
+    if getattr(args, "debug_inject", None):
+        o += " -c plllvm.debug_inject=%s" % args.debug_inject
+    return o + " " + args.pgoptions if args.pgoptions else o
+
+
 def run_psql(args, sql, opt=None, extra=""):
     env = dict(os.environ)
-    env["PGOPTIONS"] = "-c session_preload_libraries=plllvm" + extra
-    if opt is not None:
-        env["PGOPTIONS"] += " -c plllvm.pj_opt_level=%d" % opt
-    if args.debug_inject:
-        env["PGOPTIONS"] += " -c plllvm.debug_inject=%s" % args.debug_inject
+    env["PGOPTIONS"] = pgoptions(args, opt, extra)
     p = subprocess.run([args.psql, "-X", "-q", "-At", "-h", args.host, "-p", str(args.port),
                         "-d", DB, "-v", "ON_ERROR_STOP=0", "-f", "-"],
                        input=sql, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -3032,6 +3043,8 @@ def main():
     ap.add_argument("--start", type=int, default=0, help="index of the first program")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--opt-level", type=int, default=None)
+    ap.add_argument("--pgoptions", default="",
+                    help="more PGOPTIONS of every session, e.g. -c plllvm.ops=backend")
     ap.add_argument("--out", default="results-fuzz")
     ap.add_argument("--floor", type=float, default=0.5)
     ap.add_argument("--mode", choices=["flat", "rec", "ref", "elem", "sql", "dml", "fors", "row"], default="flat")
@@ -3057,6 +3070,10 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     setup(args)
+    state = run_psql(args, "SELECT backend_bc FROM plllvm_session_info();").strip()
+    if "ERROR" in state:
+        sys.exit("pj_fuzz: no session state: " + state)
+    print("pj_fuzz: operators %s" % state)
     if args.mode == "rec":
         if args.cx:
             ap.error("--cx is for flat and ref programs")

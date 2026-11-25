@@ -56,6 +56,8 @@ PG_FUNCTION_INFO_V1(plllvm_validator);
 
 bool		plllvm_regress_test_mode = false;
 char	   *plllvm_types_bc_path = NULL;
+int			plllvm_ops = PLLLVM_OPS_COPIES;
+char	   *plllvm_backend_bc_path = NULL;
 int			plllvm_opt_level = 2;
 bool		plllvm_dump_ir = false;
 int			plllvm_max_resident_compiles = 2000;
@@ -80,6 +82,12 @@ static const struct config_enum_entry debug_inject_options[] = {
 	{"pj_bad_cast_repr", PLLLVM_INJECT_PJ_BAD_CAST_REPR, false},
 	{"pj_sql_replan", PLLLVM_INJECT_PJ_SQL_REPLAN, false},
 	{"pj_verify_route", PLLLVM_INJECT_PJ_VERIFY_ROUTE, false},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry ops_options[] = {
+	{"copies", PLLLVM_OPS_COPIES, false},
+	{"backend", PLLLVM_OPS_BACKEND, false},
 	{NULL, 0, false}
 };
 
@@ -126,6 +134,23 @@ _PG_init(void)
 							   "",
 							   PGC_SUSET, GUC_NOT_IN_SAMPLE,
 							   NULL, types_bc_path_assign, NULL);
+
+	DefineCustomEnumVariable("plllvm.ops",
+							 gettext_noop("Sets what the operators of compiled code are."),
+							 gettext_noop("copies are plllvm's own bodies; backend is the server's own functions, inlined from bitcode where there is some. Read when a session first uses LLVM."),
+							 &plllvm_ops,
+							 PLLLVM_OPS_COPIES,
+							 ops_options,
+							 PGC_SUSET, 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomStringVariable("plllvm.backend_bc_path",
+							   gettext_noop("Sets the path of plllvm_backend.bc, the bitcode of the server's operator functions."),
+							   gettext_noop("Read when a session first uses LLVM, with plllvm.ops = backend. Empty means plllvm/plllvm_backend.bc next to the plllvm library, none means no bitcode."),
+							   &plllvm_backend_bc_path,
+							   "",
+							   PGC_SUSET, GUC_NOT_IN_SAMPLE,
+							   NULL, NULL, NULL);
 
 	DefineCustomIntVariable("plllvm.opt_level",
 							gettext_noop("Sets the LLVM optimization level of compiled functions."),

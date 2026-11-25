@@ -34,10 +34,13 @@
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/float.h"
+#include "utils/fmgrprotos.h"
 #include "varatt.h"
 
 #include "plllvm_host.h"
+#ifndef PLLLVM_OPS_BACKEND
 #include "plllvm_ops.h"
+#endif
 
 const uint32 plllvm_types_version = PLLLVM_TYPES_VERSION;
 const uint32 plllvm_types_llvm_major = __clang_major__;
@@ -549,6 +552,106 @@ plllvm_pj_elem_set_f64(struct PjCtx *ctx, Datum array, bool isnull, int32 sub,
 								   FLOAT8OID);
 }
 
+#ifdef PLLLVM_OPS_BACKEND
+/*
+ * Operators: the server's own functions.  A helper calls int4pl() and the
+ * like as DirectFunctionCall2Coll() does (fmgr.c:814), through a local
+ * fcinfo; plllvm_jit.c links the body of the function from bitcode of the
+ * server's source (plllvm_backend_bc.c), LLVM inlines it and SROA removes
+ * the fcinfo.  Without that bitcode the call goes to the server itself.
+ * BACKEND_OPS lists each helper once, with the function it calls.
+ */
+static pg_always_inline Datum
+v1_call1(PGFunction fn, Datum a)
+{
+	LOCAL_FCINFO(fcinfo, 1);
+	Datum		result;
+
+	InitFunctionCallInfoData(*fcinfo, NULL, 1, InvalidOid, NULL, NULL);
+	fcinfo->args[0].value = a;
+	fcinfo->args[0].isnull = false;
+	result = (*fn) (fcinfo);
+	if (fcinfo->isnull)
+		elog(ERROR, "function %p returned NULL", (void *) fn);
+	return result;
+}
+
+static pg_always_inline Datum
+v1_call2(PGFunction fn, Datum a, Datum b)
+{
+	LOCAL_FCINFO(fcinfo, 2);
+	Datum		result;
+
+	InitFunctionCallInfoData(*fcinfo, NULL, 2, InvalidOid, NULL, NULL);
+	fcinfo->args[0].value = a;
+	fcinfo->args[0].isnull = false;
+	fcinfo->args[1].value = b;
+	fcinfo->args[1].isnull = false;
+	result = (*fn) (fcinfo);
+	if (fcinfo->isnull)
+		elog(ERROR, "function %p returned NULL", (void *) fn);
+	return result;
+}
+
+#define BACKEND_OPS(OP1, OP2) \
+	OP2(plllvm_int4_pl, int32, DatumGetInt32, int32, Int32GetDatum, int32, Int32GetDatum, int4pl) \
+	OP2(plllvm_int4_mi, int32, DatumGetInt32, int32, Int32GetDatum, int32, Int32GetDatum, int4mi) \
+	OP2(plllvm_int4_mul, int32, DatumGetInt32, int32, Int32GetDatum, int32, Int32GetDatum, int4mul) \
+	OP2(plllvm_int4_div, int32, DatumGetInt32, int32, Int32GetDatum, int32, Int32GetDatum, int4div) \
+	OP2(plllvm_int4_mod, int32, DatumGetInt32, int32, Int32GetDatum, int32, Int32GetDatum, int4mod) \
+	OP1(plllvm_int4_um, int32, DatumGetInt32, int32, Int32GetDatum, int4um) \
+	OP2(plllvm_int8_pl, int64, DatumGetInt64, int64, Int64GetDatum, int64, Int64GetDatum, int8pl) \
+	OP2(plllvm_int8_mi, int64, DatumGetInt64, int64, Int64GetDatum, int64, Int64GetDatum, int8mi) \
+	OP2(plllvm_int8_mul, int64, DatumGetInt64, int64, Int64GetDatum, int64, Int64GetDatum, int8mul) \
+	OP2(plllvm_int8_div, int64, DatumGetInt64, int64, Int64GetDatum, int64, Int64GetDatum, int8div) \
+	OP2(plllvm_int8_mod, int64, DatumGetInt64, int64, Int64GetDatum, int64, Int64GetDatum, int8mod) \
+	OP1(plllvm_int8_um, int64, DatumGetInt64, int64, Int64GetDatum, int8um) \
+	OP2(plllvm_int48_pl, int64, DatumGetInt64, int32, Int32GetDatum, int64, Int64GetDatum, int48pl) \
+	OP2(plllvm_int48_mi, int64, DatumGetInt64, int32, Int32GetDatum, int64, Int64GetDatum, int48mi) \
+	OP2(plllvm_int48_mul, int64, DatumGetInt64, int32, Int32GetDatum, int64, Int64GetDatum, int48mul) \
+	OP2(plllvm_int48_div, int64, DatumGetInt64, int32, Int32GetDatum, int64, Int64GetDatum, int48div) \
+	OP2(plllvm_int84_pl, int64, DatumGetInt64, int64, Int64GetDatum, int32, Int32GetDatum, int84pl) \
+	OP2(plllvm_int84_mi, int64, DatumGetInt64, int64, Int64GetDatum, int32, Int32GetDatum, int84mi) \
+	OP2(plllvm_int84_mul, int64, DatumGetInt64, int64, Int64GetDatum, int32, Int32GetDatum, int84mul) \
+	OP2(plllvm_int84_div, int64, DatumGetInt64, int64, Int64GetDatum, int32, Int32GetDatum, int84div) \
+	OP1(plllvm_int4_from_int8, int32, DatumGetInt32, int64, Int64GetDatum, int84) \
+	OP2(plllvm_float8_pl, float8, DatumGetFloat8, float8, Float8GetDatum, float8, Float8GetDatum, float8pl) \
+	OP2(plllvm_float8_mi, float8, DatumGetFloat8, float8, Float8GetDatum, float8, Float8GetDatum, float8mi) \
+	OP2(plllvm_float8_mul, float8, DatumGetFloat8, float8, Float8GetDatum, float8, Float8GetDatum, float8mul) \
+	OP2(plllvm_float8_div, float8, DatumGetFloat8, float8, Float8GetDatum, float8, Float8GetDatum, float8div) \
+	OP1(plllvm_float8_um, float8, DatumGetFloat8, float8, Float8GetDatum, float8um) \
+	OP1(plllvm_int4_abs, int32, DatumGetInt32, int32, Int32GetDatum, int4abs) \
+	OP1(plllvm_int8_abs, int64, DatumGetInt64, int64, Int64GetDatum, int8abs) \
+	OP1(plllvm_float8_abs, float8, DatumGetFloat8, float8, Float8GetDatum, float8abs) \
+	OP1(plllvm_float8_sqrt, float8, DatumGetFloat8, float8, Float8GetDatum, dsqrt) \
+	OP1(plllvm_int4_from_float8, int32, DatumGetInt32, float8, Float8GetDatum, dtoi4) \
+	OP1(plllvm_int8_from_float8, int64, DatumGetInt64, float8, Float8GetDatum, dtoi8) \
+	OP2(plllvm_float8_eq, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8eq) \
+	OP2(plllvm_float8_ne, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8ne) \
+	OP2(plllvm_float8_lt, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8lt) \
+	OP2(plllvm_float8_le, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8le) \
+	OP2(plllvm_float8_gt, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8gt) \
+	OP2(plllvm_float8_ge, bool, DatumGetBool, float8, Float8GetDatum, float8, Float8GetDatum, float8ge)
+
+#define OP1_DEFINE(name, rt, rget, t1, a1, fn) \
+	pg_always_inline rt name(t1 v1) \
+	{ return rget(v1_call1(fn, a1(v1))); }
+#define OP2_DEFINE(name, rt, rget, t1, a1, t2, a2, fn) \
+	pg_always_inline rt name(t1 v1, t2 v2) \
+	{ return rget(v1_call2(fn, a1(v1), a2(v2))); }
+#define OP1_ENTRY(name, rt, rget, t1, a1, fn) fn,
+#define OP2_ENTRY(name, rt, rget, t1, a1, t2, a2, fn) fn,
+
+BACKEND_OPS(OP1_DEFINE, OP2_DEFINE)
+
+/* the functions the helpers call, read by plllvm_jit.c */
+PGFunction	plllvm_types_backend_entries[] =
+{
+	BACKEND_OPS(OP1_ENTRY, OP2_ENTRY)
+};
+
+#else							/* PLLLVM_OPS_BACKEND */
+
 /*
  * Operators (plllvm_ops.h).  The int48 and int84 ones widen the int4
  * argument to use the int8 ones, except int48div.
@@ -780,6 +883,8 @@ plllvm_float8_ge(float8 val1, float8 val2)
 {
 	return float8_ge(val1, val2);
 }
+
+#endif							/* PLLLVM_OPS_BACKEND */
 
 /*
  * Forces the declarations of the out-of-line host functions into the .bc,

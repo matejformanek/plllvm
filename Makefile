@@ -1,8 +1,9 @@
 # plllvm/Makefile
 
 MODULE_big = plllvm
-# src/plllvm_types.c is compiled to bitcode only (like llvmjit_types.c)
-OBJS = $(patsubst %.c,%.o,$(filter-out src/plllvm_types.c,$(wildcard src/*.c))) \
+# src/plllvm_types.c and src/plllvm_backend_bc.c are compiled to bitcode only
+# (like llvmjit_types.c)
+OBJS = $(patsubst %.c,%.o,$(filter-out src/plllvm_types.c src/plllvm_backend_bc.c,$(wildcard src/*.c))) \
 	src/plllvm_error.o
 EXTENSION = plllvm
 DATA = plllvm--0.3.sql
@@ -21,6 +22,7 @@ REGRESS_FEATURES = plllvm_types \
 		plllvm_calls \
 		plllvm_host_api \
 		plllvm_ops \
+		plllvm_ops_state \
 		plllvm_spi \
 		plllvm_array \
 		plllvm_sessions
@@ -42,7 +44,9 @@ REGRESS_EXPR = expr_basic \
 		expr_kernels \
 		expr_collide \
 		expr_bool
-REGRESS = plllvm_setup $(REGRESS_FEATURES) $(REGRESS_KERNELS) expr_plugin \
+# the test of the server's bitcode needs it
+REGRESS_BACKEND = $(if $(BACKEND_BC_WHY),,plllvm_backend)
+REGRESS = plllvm_setup $(REGRESS_FEATURES) $(REGRESS_BACKEND) $(REGRESS_KERNELS) expr_plugin \
 	$(REGRESS_EXPR) expr_stats plllvm_fatal plllvm_teardown
 
 # LANGUAGE plpgsql_jit, with PJ_LANG=plpgsql_jit (make installcheck-pj); the
@@ -57,7 +61,9 @@ REGRESS_PJ_OPT = pj_kernels pj_ops
 
 REGRESS_OPTS = --dbname=$(PL_TESTDB)
 
-EXTRA_CLEAN = stage results-plpgsql src/plllvm_types.bc src/plllvm_types_stale.bc
+EXTRA_CLEAN = stage results-plpgsql src/plllvm_types.bc src/plllvm_types_stale.bc \
+	src/plllvm_types_backend.bc src/plllvm_backend.bc src/plllvm_backend.d \
+	src/plllvm_backend.info src/plllvm_backend_stale.bc src/plllvm_backend_corrupt.bc src/plllvm_backend_craft?.bc src/plllvm_backend_manifest?.bc src/plllvm_backend_mutant.bc
 
 # PGXS of a meson-built server has empty LLVM_* variables
 LLVM ?= /opt/homebrew/opt/llvm@22
@@ -79,12 +85,14 @@ subdir = contrib/plllvm
 top_builddir = ../..
 include $(top_builddir)/src/Makefile.global
 include $(top_srcdir)/contrib/contrib-global.mk
+PG_SRC ?= $(top_srcdir)
 else
 # in the thesis workspace, default to its PG 20devel build, not the first pg_config on PATH
 THESIS_ROOT ?= $(abspath $(dir $(shell git rev-parse --path-format=absolute --git-common-dir 2>/dev/null))/..)
 PG_CONFIG ?= $(firstword $(wildcard $(THESIS_ROOT)/code/install-jit/bin/pg_config) pg_config)
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+PG_SRC ?= $(THESIS_ROOT)/code
 endif
 
 # C++ code inside, link with the C++ compiler (as src/backend/jit/llvm)
@@ -116,6 +124,66 @@ src/plllvm_types.bc: $(PLLLVM_TYPES_SRCS)
 	$(PLLLVM_CLANG) $(PLLLVM_BCFLAGS) $(CPPFLAGS) \
 		-DPLLLVM_TYPES_VERSION=$(PLLLVM_TYPES_VERSION)U -c -o $@ $<
 
+# the helpers of plllvm.ops = backend: calls of the server's own functions
+all: src/plllvm_types_backend.bc
+
+src/plllvm_types_backend.bc: $(PLLLVM_TYPES_SRCS)
+	$(PLLLVM_CLANG) $(PLLLVM_BCFLAGS) $(CPPFLAGS) -DPLLLVM_OPS_BACKEND \
+		-DPLLLVM_TYPES_VERSION=$(PLLLVM_TYPES_VERSION)U -c -o $@ $<
+
+#
+# plllvm_backend.bc, the bitcode of the functions those helpers call: int.c,
+# int8.c and float.c of the server's source, which PG_SRC must hold, as PG_PIN
+# says (tools/backend-bc.sh), with PostgreSQL's flags and the stamp of
+# plllvm_backend_bc.c.  Where it cannot be built, one line says why and
+# plllvm.ops = backend calls the server's own functions as they are, which a
+# session reports (plllvm_session_info()); PLLLVM_BACKEND_BC=none asks for
+# that.  BACKEND_BC_WHY is empty when it can be built.
+#
+PLLLVM_BACKEND_SRCS = utils/adt/int.c utils/adt/int8.c utils/adt/float.c
+BACKEND_PARTS = src/plllvm_backend.d
+# exported, so that no path needs quoting on a command line; in the server's
+# own tree (NO_PGXS) there is no installation to compare version and catalog
+# version with, and only the sha256 of the three files is checked
+export BB_PG_SRC = $(PG_SRC)
+export BB_PG_VER = $(shell $(PG_CONFIG) --version 2>/dev/null)
+export BB_CATHDR = $(if $(NO_PGXS),,$(includedir_server)/catalog/catversion.h)
+export BB_CLANG = $(PLLLVM_CLANG)
+export BB_LLVM = $(LLVM)
+export BB_BCFLAGS = $(PLLLVM_BCFLAGS)
+export BB_CPPFLAGS = $(CPPFLAGS)
+export BB_PARTS = $(BACKEND_PARTS)
+ifeq ($(PLLLVM_BACKEND_BC),none)
+BACKEND_BC_WHY = PLLLVM_BACKEND_BC=none
+else
+# make 3.81 does not pass exports to $(shell)
+BACKEND_BC_WHY := $(shell BB_PG_SRC='$(subst ','\'',$(PG_SRC))' BB_PG_VER='$(BB_PG_VER)' BB_CATHDR='$(BB_CATHDR)' ./tools/backend-bc.sh check 2>&1)
+endif
+
+all: src/plllvm_backend.bc
+
+ifeq ($(BACKEND_BC_WHY),)
+src/plllvm_backend.bc: $(wildcard $(addprefix $(PG_SRC)/src/backend/,$(PLLLVM_BACKEND_SRCS))) \
+		src/plllvm_backend_bc.c src/plllvm_host.h PG_PIN tools/backend-bc.sh
+	./tools/backend-bc.sh build $@
+
+# for the plllvm_backend test: another stamp, a truncated file, stamps with a
+# constant of another type, and types files with such a list of operators
+BACKEND_TEST_BCS = $(addprefix src/plllvm_backend_,$(addsuffix .bc,stale corrupt craft1 craft2 craft3 craft4 craft5 \
+	manifest1 manifest2 manifest3 manifest4 manifest5))
+$(BACKEND_TEST_BCS): src/plllvm_backend.bc src/plllvm_types_backend.bc
+	./tools/backend-bc.sh variant $@ $(patsubst src/plllvm_backend_%.bc,%,$@)
+
+installcheck: $(BACKEND_TEST_BCS)
+else
+src/plllvm_backend.bc: FORCE
+	@rm -f $@ src/plllvm_backend.info
+	@echo "plllvm: no plllvm_backend.bc ($(BACKEND_BC_WHY)): plllvm.ops = backend will call the server's own functions as they are"
+endif
+
+.PHONY: FORCE
+FORCE:
+
 # PGXS sets CPPFLAGS with override, so a plain += would be ignored
 src/plllvm_jit.o: override CPPFLAGS += -DPLLLVM_TYPES_VERSION=$(PLLLVM_TYPES_VERSION)U
 src/plllvm_jit.o: $(PLLLVM_TYPES_SRCS)
@@ -135,9 +203,15 @@ uninstall: uninstall-types
 
 .PHONY: install-types uninstall-types install-build-info
 
-install-types: src/plllvm_types.bc
+# the bitcode of the server's functions when it was built; an older installed
+# one is removed otherwise, or ops = backend would load it
+install-types install-build-info: src/plllvm_backend.bc
+install-types: src/plllvm_types.bc src/plllvm_types_backend.bc
 	$(MKDIR_P) '$(DESTDIR)$(pkglibdir)/plllvm'
-	$(INSTALL_DATA) src/plllvm_types.bc '$(DESTDIR)$(pkglibdir)/plllvm/'
+	$(INSTALL_DATA) src/plllvm_types.bc src/plllvm_types_backend.bc '$(DESTDIR)$(pkglibdir)/plllvm/'
+	rm -f '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc'
+	[ ! -f src/plllvm_backend.bc ] || \
+	  $(INSTALL_DATA) src/plllvm_backend.bc '$(DESTDIR)$(pkglibdir)/plllvm/'
 
 # ties an installation to its sources, for the benchmarks
 install-build-info: install-lib install-types
@@ -145,10 +219,17 @@ install-build-info: install-lib install-types
 	  echo "git_dirty=`git status --porcelain --untracked-files=no | wc -l | tr -d ' '`"; \
 	  echo "plllvm_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/$(MODULE_big)$(DLSUFFIX)' | cut -d' ' -f1`"; \
 	  echo "types_bc_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc' | cut -d' ' -f1`"; \
+	  echo "types_backend_bc_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types_backend.bc' | cut -d' ' -f1`"; \
+	  if [ -f src/plllvm_backend.bc ]; then \
+	    echo "backend_bc_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc' | cut -d' ' -f1`"; \
+	    echo "backend_bc_source=`head -n 1 src/plllvm_backend.info`"; \
+	  else echo "backend_bc_source=none"; fi; \
 	} > '$(DESTDIR)$(pkglibdir)/plllvm/build-info.txt'
 
 uninstall-types:
 	rm -f '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc' \
+		'$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types_backend.bc' \
+		'$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc' \
 		'$(DESTDIR)$(pkglibdir)/plllvm/build-info.txt'
 	rmdir '$(DESTDIR)$(pkglibdir)/plllvm' 2>/dev/null || true
 
@@ -184,7 +265,7 @@ endif
 .PHONY: port-ok doctor stage cluster-init cluster-start cluster-stop pgindent \
 	installcheck-discard installcheck-opt installcheck-hazard installcheck-plpgsql \
 	installcheck-expr installcheck-pj installcheck-pj-once installcheck-pj-opt installcheck-pj-fdw \
-	installcheck-plpgsql-pj check-pj-ir check-pj-cmodule pl-drift verify check-host-api kernels check-kernels
+	installcheck-plpgsql-pj installcheck-ops check-pj-ir check-pj-cmodule pl-drift verify check-host-api kernels check-kernels
 
 # 5432, 5433 belong to pg-claude, 5444 to the perf cluster
 port-ok:
@@ -204,15 +285,18 @@ doctor: all
 	theirs=`otool -L '$(pkglibdir)/llvmjit$(DLSUFFIX)' | awk '/libLLVM/ {print $$1}'`; \
 	[ -n "$$ours" -a "$$ours" = "$$theirs" ] || { echo "libLLVM is '$$ours', llvmjit has '$$theirs'"; rc=1; }; \
 	[ $$rc = 0 ] && echo "doctor: $$v (catversion $$cv), LLVM $$lv (pinned), $$ours"; \
+	if [ -f src/plllvm_backend.bc ]; then echo "doctor: backend bitcode, `head -n 1 src/plllvm_backend.info`"; \
+	else echo "doctor: no backend bitcode: plllvm.ops = backend calls the server's own functions as they are"; fi; \
 	exit $$rc
 
 # rm first: overwriting a file that a backend has mapped can crash it
 stage: all
 	$(MKDIR_P) '$(STAGE)/share/extension' '$(STAGE)/lib/plllvm'
 	cp $(EXTENSION).control $(DATA) '$(STAGE)/share/extension/'
-	rm -f '$(STAGE)/lib/$(MODULE_big)$(DLSUFFIX)' '$(STAGE)/lib/plllvm/plllvm_types.bc'
+	rm -f '$(STAGE)/lib/$(MODULE_big)$(DLSUFFIX)' '$(STAGE)/lib/plllvm/'*.bc
 	cp $(MODULE_big)$(DLSUFFIX) '$(STAGE)/lib/'
-	cp src/plllvm_types.bc '$(STAGE)/lib/plllvm/'
+	cp src/plllvm_types.bc src/plllvm_types_backend.bc '$(STAGE)/lib/plllvm/'
+	[ ! -f src/plllvm_backend.bc ] || cp src/plllvm_backend.bc '$(STAGE)/lib/plllvm/'
 
 cluster-init: port-ok
 	$(MKDIR_P) '$(dir $(PLLLVM_DATA))'
@@ -236,6 +320,9 @@ installcheck-discard:
 	$(MAKE) installcheck REGRESS='plllvm_setup plllvm_calls plllvm_cache' \
 		PGOPTIONS='-c debug_discard_caches=1'
 
+OPS_PGOPTIONS ?=
+OPS_EXPECT ?=
+
 # the operators and the kernels at the other opt levels, against the same
 # expected output
 installcheck-opt:
@@ -253,6 +340,7 @@ installcheck-opt:
 # expr_stats, taken at the first evaluation.
 #
 EXPR_JIT = -c session_preload_libraries=plllvm -c plllvm.expr_jit=on
+OPS_BACKEND = -c plllvm.ops=backend
 
 installcheck-expr:
 	$(MAKE) installcheck REGRESS='plllvm_setup $(REGRESS_EXPR) expr_stats'
@@ -262,6 +350,8 @@ installcheck-expr:
 		PGOPTIONS='$(EXPR_JIT) -c plllvm.expr_opt_level=2'
 	$(MAKE) installcheck REGRESS='plllvm_setup $(REGRESS_EXPR) expr_stats' \
 		PGOPTIONS='$(EXPR_JIT) -c plllvm.expr_opt_level=2 -c plllvm.expr_eager=on'
+	$(if $(BACKEND_BC_WHY),,$(MAKE) installcheck REGRESS='plllvm_setup $(REGRESS_EXPR) expr_stats plllvm_ops_state' \
+		PGOPTIONS='$(EXPR_JIT) $(OPS_BACKEND) -c plllvm.expr_opt_level=2 -c plllvm.expr_eager=on')
 	$(MAKE) installcheck REGRESS='plllvm_setup expr_stats' \
 		PGOPTIONS='$(EXPR_JIT) -c plllvm.expr_opt_level=2 -c plllvm.expr_eager=on -c debug_discard_caches=1'
 
@@ -284,7 +374,6 @@ installcheck-hazard: port-ok
 # throwaway cluster only.  With plllvm in shared_preload_libraries the
 # first run has it loaded too, and compares nothing against stock PL/pgSQL.
 #
-PG_SRC ?= $(THESIS_ROOT)/code
 PG_BUILD ?= $(THESIS_ROOT)/code/build-jit
 PLPGSQL_TESTS = plpgsql_array plpgsql_cache plpgsql_call plpgsql_control \
 	plpgsql_copy plpgsql_domain plpgsql_misc plpgsql_record plpgsql_simple \
@@ -349,6 +438,7 @@ installcheck-pj: check-oracle
 	$(call pj_run,$(PLPGSQL_LOAD) -c plllvm.pj_opt_level=2,$(PJ_FIXTURE) $(REGRESS_PJ) pj_stats)
 	$(call pj_run,$(PLPGSQL_LOAD) -c plllvm.pj_codegen=v1,$(PJ_FIXTURE) $(REGRESS_PJ) pj_stats)
 	$(call pj_run,$(EXPR_JIT) -c plllvm.expr_eager=on,$(PJ_FIXTURE) $(REGRESS_PJ) pj_stats)
+	$(if $(BACKEND_BC_WHY),,$(call pj_run,$(PLPGSQL_LOAD) $(OPS_BACKEND),$(PJ_FIXTURE) $(REGRESS_PJ) pj_stats plllvm_ops_state))
 	$(call pj_run,$(PLPGSQL_LOAD) -c debug_discard_caches=1,$(PJ_FIXTURE) pj_guards pj_array pj_results pj_stats)
 	$(call pj_run,$(PLPGSQL_LOAD) -c plllvm.debug_inject=pj_verify_route,$(PJ_FIXTURE) $(REGRESS_PJ) pj_stats)
 
@@ -376,6 +466,51 @@ installcheck-pj-fdw:
 installcheck-pj-opt:
 	@[ -z '$(REGRESS_PJ_OPT)' ] || \
 	  $(call pj_run,$(PLPGSQL_LOAD) -c plllvm.pj_opt_level=3,$(PJ_FIXTURE) $(REGRESS_PJ_OPT))
+
+# The proof that the suites see a wrong operator: bitcode with one fault and
+# the stamp of the real one must make the suites of the operators fail, and
+# the real one must pass them.  For a throwaway cluster only: a wrong operator
+# may fault
+BACKEND_MUTANTS = int4mul float8pl dtoi4 errsave
+
+.PHONY: check-backend-mutation
+
+check-backend-mutation: port-ok src/plllvm_backend.bc
+	@case "$(origin PLLLVM_PORT):$(PLLLVM_PORT)" in file:*|*:|*:544[2-5]) \
+	  echo "check-backend-mutation needs the PLLLVM_PORT of a throwaway cluster" >&2; \
+	  exit 1;; esac
+	@[ -z '$(BACKEND_BC_WHY)' ] || { echo "no backend bitcode: $(BACKEND_BC_WHY)" >&2; exit 1; }
+	rc=0; for m in real $(BACKEND_MUTANTS); do \
+	  bc=src/plllvm_backend.bc; killed=0; \
+	  [ $$m = real ] || { ./tools/backend-bc.sh mutant src/plllvm_backend_mutant.bc $$m || exit 1; \
+	    bc=src/plllvm_backend_mutant.bc; }; \
+	  for t in plllvm_ops pj_ops expr_ops; do \
+	    case $$t in \
+	    pj_ops) env="$(PLPGSQL_LOAD)"; fix='$(PJ_FIXTURE)'; lang=plpgsql_jit;; \
+	    expr_ops) env="$(EXPR_JIT) -c plllvm.expr_eager=on"; fix=plllvm_setup; lang=plpgsql;; \
+	    *) env=; fix=plllvm_setup; lang=plpgsql;; esac; \
+	    PJ_LANG=$$lang $(MAKE) installcheck REGRESS="$$fix $$t" \
+	      PGOPTIONS="$$env $(OPS_BACKEND) -c plllvm.backend_bc_path=$(CURDIR)/$$bc" > /dev/null 2>&1; \
+	    r=$$?; echo "$$m $$t: exit $$r"; \
+	    [ $$r = 0 ] || killed=1; \
+	    [ $$m != real ] || [ $$r = 0 ] || rc=1; \
+	  done; \
+	  [ $$m = real ] || [ $$killed = 1 ] || { echo "mutant $$m survives every suite"; rc=1; }; \
+	done; exit $$rc
+
+# The edge cases of the operators (host API, Stage 1, plpgsql_jit) at the opt
+# levels 0, 2 and 3, with the server's own bitcode and without it
+installcheck-ops:
+	for ops in $(if $(BACKEND_BC_WHY),,'$(OPS_BACKEND)') '$(OPS_BACKEND) -c plllvm.backend_bc_path=none'; do \
+	  for o in 0 2 3; do \
+	    $(MAKE) installcheck REGRESS='plllvm_setup plllvm_ops plllvm_ops_state' \
+	      PGOPTIONS="$$ops -c plllvm.opt_level=$$o" || exit 1; \
+	    $(MAKE) installcheck REGRESS='plllvm_setup expr_ops expr_stats plllvm_ops_state' \
+	      PGOPTIONS="$(EXPR_JIT) $$ops -c plllvm.expr_eager=on -c plllvm.expr_opt_level=$$o" || exit 1; \
+	    PJ_LANG=plpgsql_jit $(MAKE) installcheck REGRESS='$(PJ_FIXTURE) pj_ops plllvm_ops_state' \
+	      PGOPTIONS="$(PLPGSQL_LOAD) $$ops -c plllvm.pj_opt_level=$$o" || exit 1; \
+	  done; \
+	done
 
 #
 # PG's PL/pgSQL tests with every LANGUAGE plpgsql changed to plpgsql_jit
@@ -454,10 +589,14 @@ installcheck-plpgsql-pj: port-ok
 
 # The optimized IR of plpgsql_jit loop and is_prime against the hand-written
 # kernels: no local slot, no call but the poll, at most 1.5 times the
-# instructions of the loop
+# instructions of the loop.  OPS_PGOPTIONS reaches the sessions of this and of
+# the fuzzer, e.g. -c plllvm.ops=backend; with OPS_EXPECT set the operators
+# must be the server's own, inlined, and none may be left as a call.
 check-pj-ir: port-ok
-	python3 -I tools/pj_ircheck.py --psql '$(bindir)/psql' --host /tmp \
-	  --port $(PLLLVM_PORT) --opt '$(LLVM)/bin/opt' --kernels examples/kernels
+	python3 -I tools/pj_ircheck.py --opt '$(LLVM)/bin/opt' --selftest
+	PGOPTIONS='$(OPS_PGOPTIONS)' python3 -I tools/pj_ircheck.py --psql '$(bindir)/psql' \
+	  --host /tmp --port $(PLLLVM_PORT) --opt '$(LLVM)/bin/opt' --kernels examples/kernels \
+	  $(if $(OPS_EXPECT),--expect-backend)
 
 # Pins that load a C module (tools/pj_cmodule_pins.sh): skipped, with the
 # reason printed, where no module can be built
@@ -478,6 +617,7 @@ pl-drift:
 # difference is reported by seed, with the program and both outputs in
 # results-fuzz/.  Not part of installcheck or verify.  NCX programs of each of
 # the flat and ref modes also have CASE and SELECT INTO (--cx).
+PJ_FUZZ = python3 -I tools/pj_fuzz.py --pgoptions '$(OPS_PGOPTIONS)' --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT)
 N ?= 2000
 NREC ?= 500
 NREF ?= 500
@@ -504,28 +644,28 @@ fuzz-pj: port-ok check-oracle
 	  exit 1;; esac
 	rm -rf results-fuzz
 	rc=0; for o in 0 2; do \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --n $(N) --seed $(SEED) --opt-level $$o --out results-fuzz/O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode rec --n $(NREC) --seed $(SEED) --opt-level $$o --out results-fuzz/rec-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode ref --n $(NREF) --seed $(SEED) --opt-level $$o --out results-fuzz/ref-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --cx --floor 0.3 --n $(NCX) --seed $(SEED) --opt-level $$o --out results-fuzz/cx-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode ref --cx --floor 0.3 --n $(NCX) --seed $(SEED) --opt-level $$o --out results-fuzz/refcx-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode elem --n $(NELEM) --seed $(SEED) --opt-level $$o --out results-fuzz/elem-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode sql --n $(NSQL) --seed $(SEED) --opt-level $$o --out results-fuzz/sql-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode dml --n $(NDML) --seed $(SEED) --opt-level $$o --out results-fuzz/dml-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode fors --n $(NFORS) --seed $(SEED) --opt-level $$o --out results-fuzz/fors-O$$o || rc=1; \
-	  python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	  $(PJ_FUZZ) \
 	    --mode row --n $(NROW) --seed $(SEED) --opt-level $$o --out results-fuzz/row-O$$o || rc=1; \
 	done; \
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --n $(N) --seed $(SEED) --debug-inject pj_verify_route --out results-fuzz/route || rc=1; \
 	exit $$rc
 
@@ -549,40 +689,40 @@ check-pj-fuzz: port-ok
 	  exit 1;; esac
 	python3 -I tools/pj_fuzz.py --selftest
 	mkdir -p results-fuzz
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --seed 22 --start 745 --n 1 --opt-level 0 --out results-fuzz/unit > results-fuzz/unit.log; \
 	  rc=$$?; cat results-fuzz/unit.log >&2; [ $$rc = 0 ] && \
 	  grep -q 'stale-privilege=1 permissive=0 mismatch=0' results-fuzz/unit.log
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode rec --seed 21 --start 597 --n 1 --opt-level 2 --out results-fuzz/unit > results-fuzz/unit.log; \
 	  rc=$$?; cat results-fuzz/unit.log >&2; [ $$rc = 0 ] && \
 	  grep -q 'frame-mix=1 history=0 stale-privilege=0 permissive=0' results-fuzz/unit.log
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode rec --seed 33 --start 129 --n 1 --opt-level 0 --out results-fuzz/unit > results-fuzz/unit.log; \
 	  rc=$$?; cat results-fuzz/unit.log >&2; [ $$rc = 0 ] && \
 	  grep -q 'mismatch=0 frame-mix=0 history=1 ' results-fuzz/unit.log
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --cx --floor 0.3 --floor-cx 0.15 --seed 41 --n 300 --opt-level 0 --out results-fuzz/cx-flat > results-fuzz/cx-flat.log; \
 	  rc=$$?; cat results-fuzz/cx-flat.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode ref --cx --floor 0.3 --floor-cx 0.15 --seed 41 --n 300 --opt-level 2 --out results-fuzz/cx-ref > results-fuzz/cx-ref.log; \
 	  rc=$$?; cat results-fuzz/cx-ref.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode elem --seed 21 --n 150 --opt-level 0 --out results-fuzz/elem-O0 > results-fuzz/elem-O0.log; \
 	  rc=$$?; cat results-fuzz/elem-O0.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode elem --seed 22 --n 150 --opt-level 2 --out results-fuzz/elem-O2 > results-fuzz/elem-O2.log; \
 	  rc=$$?; cat results-fuzz/elem-O2.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode sql --seed 21 --n 150 --opt-level 0 --out results-fuzz/sql-O0 > results-fuzz/sql-O0.log; \
 	  rc=$$?; cat results-fuzz/sql-O0.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode dml --seed 21 --n 150 --opt-level 0 --floor-dml 0.25 --out results-fuzz/dml-O0 > results-fuzz/dml-O0.log; \
 	  rc=$$?; cat results-fuzz/dml-O0.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode fors --seed 21 --n 150 --opt-level 0 --out results-fuzz/fors-O0 > results-fuzz/fors-O0.log; \
 	  rc=$$?; cat results-fuzz/fors-O0.log >&2; [ $$rc = 0 ]
-	python3 -I tools/pj_fuzz.py --psql '$(bindir)/psql' --host /tmp --port $(PLLLVM_PORT) \
+	$(PJ_FUZZ) \
 	  --mode row --seed 21 --n 150 --opt-level 0 --out results-fuzz/row-O0 > results-fuzz/row-O0.log; \
 	  rc=$$?; cat results-fuzz/row-O0.log >&2; [ $$rc = 0 ]
 
@@ -599,13 +739,15 @@ verify: port-ok
 	step $(MAKE) all stage; \
 	[ -d '$(PLLLVM_DATA)' ] || step $(MAKE) cluster-init; \
 	'$(bindir)/pg_ctl' -D '$(PLLLVM_DATA)' status > /dev/null || step $(MAKE) cluster-start; \
-	for t in installcheck installcheck-opt installcheck-discard installcheck-hazard \
+	for t in installcheck installcheck-opt installcheck-ops installcheck-discard installcheck-hazard \
 	  check-host-api pgindent doctor check-oracle installcheck-expr installcheck-plpgsql \
 	  installcheck-pj installcheck-pj-once installcheck-pj-opt installcheck-pj-fdw installcheck-plpgsql-pj \
 	  check-pj-ir check-pj-cmodule check-pj-fuzz pl-drift; do \
 	  step $(MAKE) $$t; \
 	  [ $$t != pgindent ] || step git diff --exit-code; \
 	done; \
+	$(if $(BACKEND_BC_WHY),,step $(MAKE) check-pj-ir OPS_PGOPTIONS='$(OPS_BACKEND)' OPS_EXPECT=1; \
+	step $(MAKE) check-backend-mutation;) \
 	step $(MAKE) cluster-stop; \
 	exit $$fail
 
@@ -613,12 +755,14 @@ verify: port-ok
 HOST_API_INTERNAL = plllvm_rt_site_call plllvm_rt_site_null plllvm_rt_array_access
 
 # docs/host-api.ll declares every other plllvm_* name of plllvm_types.bc
-check-host-api: src/plllvm_types.bc
-	$(LLVM)/bin/llvm-nm -j $< | sed 's/^_//' | grep '^plllvm_' | \
-		grep -v -x -e plllvm_attr_template -e 'plllvm_types_.*' -e 'plllvm_pj_.*' $(addprefix -e ,$(HOST_API_INTERNAL)) | \
-		sort -u > $@.bc
+check-host-api: src/plllvm_types.bc src/plllvm_types_backend.bc
 	sed -n 's/^declare .*@\(plllvm_[a-z0-9_]*\)(.*/\1/p' docs/host-api.ll | sort -u > $@.ll
-	diff $@.bc $@.ll; rc=$$?; rm -f $@.bc $@.ll; exit $$rc
+	rc=0; for t in $^; do \
+	  $(LLVM)/bin/llvm-nm -j $$t | sed 's/^_//' | grep '^plllvm_' | \
+	    grep -v -x -e plllvm_attr_template -e 'plllvm_types_.*' -e 'plllvm_pj_.*' $(addprefix -e ,$(HOST_API_INTERNAL)) | \
+	    sort -u > $@.bc; \
+	  diff $@.bc $@.ll || rc=1; \
+	done; rm -f $@.bc $@.ll; exit $$rc
 
 installcheck: check-host-api
 

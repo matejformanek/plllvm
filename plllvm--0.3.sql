@@ -40,7 +40,7 @@ CREATE FUNCTION plllvm_session_info()
   RETURNS TABLE(llvm_version text, triple text, data_layout text,
                 libllvm text, types_bc text, init_ms float8,
                 compiles int8, compile_failures int8, retired int8,
-                rss_bytes int8, spi_statements int8)
+                rss_bytes int8, spi_statements int8, backend_bc text)
   LANGUAGE c AS 'MODULE_PATHNAME';
 
 REVOKE ALL ON FUNCTION plllvm_session_info() FROM PUBLIC;
@@ -52,7 +52,7 @@ CREATE FUNCTION plllvm_code_cache()
                 verify_ms float8, resolve_ms float8, optimize_ms float8,
                 emit_ms float8, total_ms float8, retired bool,
                 code_addr text, frame bool, kind text,
-                translate_ms float8)
+                translate_ms float8, be_calls_left int4, allocas_left int4)
   LANGUAGE c AS 'MODULE_PATHNAME';
 
 REVOKE ALL ON FUNCTION plllvm_code_cache() FROM PUBLIC;

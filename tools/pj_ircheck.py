@@ -12,6 +12,13 @@ and fails if
     slot of the context, or calls anything but ProcessInterrupts,
   - the hot count is more than 1.5 times that of the hand-written code.
 
+The operators run the server's own functions, inlined from bitcode: with the
+session state "plllvm: N/N" (--expect-backend) the function must also have
+no call of an operator and no local slot left, as plllvm_code_cache() counts.
+The error paths of those bodies call errstart_cold and the like, or functions
+that hotcoldsplit outlined from them (name.cold.N); a block that calls one of
+them is as cold as the poll.
+
 fib has no loop and calls itself by design: the whole function is counted
 (the hand-written one has two), it must keep no local slot and make exactly two
 calls through a site, and the ratio is printed, not checked.
@@ -44,6 +51,10 @@ MAX_RATIO = 1.5
 COLD_CALLS = ("@ProcessInterrupts", "@plllvm_pj_elem_get_slow",
               "@plllvm_pj_elem_set_slow")
 ARRAY_KERNELS = ("nbody", "spectralnorm")
+
+# the error paths of the server's operator functions, for every kernel
+ERROR_CALLS = re.compile(r"@(errstart_cold|errstart|errfinish|errsave_start|"
+                         r"errsave_finish|[\w.$]+\.cold\.\d+)\(")
 
 # name: (result type, body), and the argument of the first and the second call
 KERNELS = {
@@ -144,6 +155,11 @@ SELECT {k}_ll({arg});
 DO $$ BEGIN RAISE LOG 'pjcheck pj'; END $$;
 SELECT {k}_pj({arg});
 SELECT {k}_pj({arg});
+DO $$ DECLARE r record; BEGIN
+  FOR r IN SELECT be_calls_left AS c, allocas_left AS a
+             FROM plllvm_code_cache() WHERE kind = 'pj' LOOP
+    RAISE LOG 'pjcheck counters % %', r.c, r.a;
+  END LOOP; END $$;
 DROP FUNCTION {k}_ll(integer);
 DROP FUNCTION {k}_pj(integer);
 """
@@ -169,7 +185,13 @@ def dump(args, kernel):
     out = {}
     which = None
     block = None
+    counters = []
     for line in err.splitlines():
+        m = re.match(r"LOG:  pjcheck counters (\S+) (\S+)", line)
+        if m:
+            counters.append(m.groups())
+            block = None
+            continue
         m = re.match(r"LOG:  pjcheck (\w+)", line)
         if m:
             which = m.group(1)
@@ -181,7 +203,9 @@ def dump(args, kernel):
             block.append(line)
     if set(out) != {"ll", "pj"}:
         sys.exit("%s: no IR dumped for both (got %s)" % (kernel, sorted(out)))
-    return {k: "\n".join(v) + "\n" for k, v in out.items()}
+    ir = {k: "\n".join(v) + "\n" for k, v in out.items()}
+    ir["counters"] = counters
+    return ir
 
 
 def parse(text):
@@ -252,7 +276,8 @@ def analyze_whole(text):
         else:
             insts.append(line.strip())
     for insts in blocks:
-        cold = any("@ProcessInterrupts" in i for i in insts)
+        cold = any("@ProcessInterrupts" in i or ERROR_CALLS.search(i)
+                   for i in insts)
         hot += 0 if cold else len(insts)
         sites += sum("call " in i and "@plllvm_pj_site(" in i for i in insts)
         problems += ["local slot: " + i for i in insts if " = alloca " in i]
@@ -272,7 +297,8 @@ def analyze(text, opt, array=False):
     func, names = innermost_loop(text, opt)
     for name in names:
         insts = funcs[func].get(name, [])
-        cold = any(c in i for i in insts for c in cold_calls)
+        cold = any(c in i for i in insts for c in cold_calls) or \
+            any(ERROR_CALLS.search(i) for i in insts)
         for i in insts:
             hot += not cold
             if "= load volatile" in i:
@@ -285,7 +311,7 @@ def analyze(text, opt, array=False):
                 elif not array:
                     problems.append("store in the loop: " + i)
             m = re.search(r"\bcall [^@]*@([\w.$\"]+)\(", i)
-            if m:
+            if m and not ERROR_CALLS.search(i):
                 calls[m.group(1)] += 1
     for callee in calls:
         if callee not in allowed and not callee.startswith("llvm."):
@@ -297,27 +323,100 @@ def analyze(text, opt, array=False):
     return hot, stores, calls, problems
 
 
+# a loop whose rare block calls ERR
+LOOP = """\
+declare void @ERR(i32)
+
+define i32 @f(i32 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i2, %cont ]
+  %c = icmp slt i32 %i, %n
+  br i1 %c, label %body, label %exit
+body:
+  %i2 = add i32 %i, 1
+  %t = icmp eq i32 %i2, 77
+  br i1 %t, label %err, label %cont
+err:
+  call void @ERR(i32 %i2)
+  br label %cont
+cont:
+  br label %loop
+exit:
+  ret i32 %i
+}
+"""
+
+
+def selftest(opt):
+    """The error calls are cold in every kernel, an operator call is not."""
+    for err in ("errfinish", "errsave_finish", "float8pl.cold.1"):
+        problems = analyze(LOOP.replace("ERR", err), opt)[3]
+        if problems:
+            sys.exit("selftest: a call of %s in a rare block: %s" %
+                     (err, problems))
+    problems = analyze(LOOP.replace("ERR", "int4pl"), opt)[3]
+    if problems != ["call in the loop: int4pl"]:
+        sys.exit("selftest: a call of int4pl in the loop gave %s" % problems)
+    print("pj_ircheck: selftest ok")
+
+
+def session_state(args):
+    """backend_bc of plllvm_session_info() of a session as the kernels run."""
+    cmd = [args.psql, "-X", "-q", "-At", "-h", args.host, "-p", str(args.port),
+           "-d", args.dbname, "-c", "SELECT backend_bc FROM plllvm_session_info()"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit("psql failed:\n" + r.stderr)
+    return r.stdout.strip()
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--psql", required=True)
-    ap.add_argument("--host", required=True)
-    ap.add_argument("--port", required=True)
+    ap.add_argument("--psql")
+    ap.add_argument("--host")
+    ap.add_argument("--port")
     ap.add_argument("--opt", required=True)
-    ap.add_argument("--kernels", required=True)
+    ap.add_argument("--kernels")
     ap.add_argument("--dbname", default="pj_ircheck")
+    ap.add_argument("--expect-backend", action="store_true",
+                    help="fail unless the operators are the server's own, "
+                    "inlined: state plllvm: N/N, no call or local slot left")
+    ap.add_argument("--selftest", action="store_true", help="no cluster")
     ap.add_argument("kernel", nargs="*", default=sorted(KERNELS))
     args = ap.parse_args()
+    if args.selftest:
+        return selftest(args.opt)
+    if None in (args.psql, args.host, args.port, args.kernels):
+        ap.error("--psql, --host, --port and --kernels are required")
 
     psql(args, "DROP DATABASE IF EXISTS %s;\nCREATE DATABASE %s;\n" %
          ((args.dbname,) * 2), dbname="postgres")
     psql(args, "CREATE EXTENSION plllvm;\n")
 
     failed = False
+    state = session_state(args)
+    print("operators: %s" % state)
+    m = re.match(r"plllvm: (\d+)/(\d+) operators", state)
+    if args.expect_backend and not (m and m.group(1) == m.group(2)):
+        print("  FAIL: the session state is not plllvm: N/N")
+        failed = True
     print("%-10s %7s %7s %6s  %s" % ("kernel", "ll hot", "pj hot", "ratio",
                                      "pj loop"))
     try:
         for kernel in args.kernel:
             ir = dump(args, kernel)
+            counters = ir["counters"]
+            if args.expect_backend:
+                if not counters:
+                    print("  FAIL %s: no counters of the function" % kernel)
+                    failed = True
+                for calls, allocas in counters:
+                    if (calls, allocas) != ("0", "0"):
+                        print("  FAIL %s: %s operator calls and %s local slots "
+                              "left" % (kernel, calls, allocas))
+                        failed = True
             if kernel == "fib":
                 ll_hot = analyze_whole(ir["ll"])[0]
                 hot, sites, problems = analyze_whole(ir["pj"])

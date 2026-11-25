@@ -78,6 +78,10 @@ typedef struct plllvm_jit_module
 	int			ir_instructions;	/* of the user IR, before linking */
 	int			helpers_linked; /* host helper definitions pulled in */
 	int			cfi_left;		/* calls of plllvm_cfi after optimisation */
+	int			be_calls_left;	/* calls of the server's operator functions
+								 * and local slots after optimisation, -1 with
+								 * the copies */
+	int			allocas_left;
 	double		parse_bc_ms;
 	double		parse_ms;
 	double		link_ms;
@@ -107,6 +111,8 @@ typedef struct plllvm_jit_result
 	int			ir_instructions;
 	int			helpers_linked;
 	int			cfi_left;		/* -1 when not optimised */
+	int			be_calls_left;	/* likewise, see plllvm_jit_module */
+	int			allocas_left;
 	int			checks_inserted;	/* plllvm.auto_checks calls added */
 	bool		needs_frame;
 	bool		uses_spi;
@@ -122,6 +128,8 @@ typedef struct plllvm_jit_session_info
 	char	   *data_layout;
 	char	   *libllvm;		/* file of the loaded libLLVM */
 	char	   *types_bc;		/* file the session was set up from */
+	char	   *backend_bc;		/* what the operators are, and why not the
+								 * server's bitcode if they are not */
 	double		init_ms;
 	int64		compiles;		/* of functions, as the next two */
 	int64		compile_failures;
