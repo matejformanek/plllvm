@@ -931,6 +931,8 @@ void	   *referenced_functions[] =
 	plllvm_pj_fors_open,
 	plllvm_pj_fors_next,
 	plllvm_pj_fors_close,
+	plllvm_pj_datum,
+	plllvm_pj_rec_init,
 	plllvm_keep,
 	plllvm_scratch_reset,
 	plllvm_array_arg,

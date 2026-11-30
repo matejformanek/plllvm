@@ -306,7 +306,7 @@ plllvm_pj_datums_release(PjCtx *ctx)
 {
 	if (ctx->lv != NULL && ctx->lv->datum_cxt != NULL)
 	{
-		plllvm_pj_estate_reset(ctx->lv);
+		plllvm_pj_estate_reset(ctx->lv, ctx->harvest);
 		MemoryContextReset(ctx->lv->datum_cxt);
 	}
 }
@@ -372,7 +372,7 @@ plllvm_pj_level(PjCtx *ctx)
 	if (lv->serial != ctx->serial)
 	{
 		level_reset(lv);
-		plllvm_pj_estate_reset(lv);
+		plllvm_pj_estate_reset(lv, ctx->harvest);
 		MemoryContextReset(lv->datum_cxt);
 		lv->serial = ctx->serial;
 	}
@@ -421,10 +421,7 @@ level_build(PjLevel *lv, PjHarvest *h)
 
 	/* the executor's steps for a record are PL/pgSQL's, on the stand-in */
 	if (h->has_rec)
-	{
-		params->paramCompile = plllvm_pj_param_compile;
-		params->paramFetchArg = plllvm_pj_estate(lv, h);
-	}
+		plllvm_pj_list_hook(params, plllvm_pj_estate(lv, h), NULL);
 }
 
 /* the level has no state of this transaction */

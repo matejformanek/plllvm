@@ -243,7 +243,8 @@ SELECT pj_expect('pf_big(integer)', 'compiled') \gset
 SELECT pj_expect('pf_reopen(integer)', 'compiled') \gset
 
 -- B2: the shapes that stay declined, with the reasons: a query that writes,
--- also in a CTE, and a record (EXECUTE and cursors are declined as before)
+-- also in a CTE (EXECUTE and cursors are declined as before); a record is
+-- taken (see pj_records)
 CREATE TABLE pf_log (n int);
 CREATE FUNCTION pf_wr(n int) RETURNS int LANGUAGE :pj_lang AS $$
 DECLARE a int; s int := 0;
@@ -266,7 +267,7 @@ SELECT pf_w('SELECT pf_wr(3), pf_wr2(3), pf_rcd(3)') \gset
 SELECT pf_wr(3), pf_wr2(3), pf_rcd(3);
 SELECT pj_expect('pf_wr(integer)', 'declined:fors:writes') \gset
 SELECT pj_expect('pf_wr2(integer)', 'declined:fors:writes') \gset
-SELECT pj_expect('pf_rcd(integer)', 'declined:datum:record') \gset
+SELECT pj_expect('pf_rcd(integer)', 'compiled') \gset
 
 -- B3: TRUNCATE and ANALYZE between calls: the plan of the loop is stale and
 -- runs; the function stays compiled, with no translation

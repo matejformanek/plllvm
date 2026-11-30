@@ -165,6 +165,10 @@ static PjFrame *frame_find(List *frames, const char *label, bool loop_only,
 						   bool *crossed_for);
 static bool signature_polymorphic(PLpgSQL_function *func);
 static void env_init(PjEnv *env, PLpgSQL_function *func, PjHarvest *h);
+static bool record_param(PLpgSQL_function *func, const Param *p);
+static bool recfield_param(PLpgSQL_function *func, const Param *p);
+static void record_value(plllvm_ir *ir, int dno, Oid expected,
+						 const char **datum, const char **isnull);
 static bool param_check(plllvm_expr_env *env, const Param *p,
 						StringInfo facts);
 static void param_emit(plllvm_expr_env *env, plllvm_ir *ir, const Param *p,
@@ -439,19 +443,27 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 		case PLPGSQL_STMT_FORS:
 			{
 				PLpgSQL_stmt_fors *fs = (PLpgSQL_stmt_fors *) stmt;
-				PLpgSQL_row *row;
+				PjFrame    *frame;
 
-				if (fs->var->dtype != PLPGSQL_DTYPE_ROW)
-					return "datum:record";
-				row = (PLpgSQL_row *) fs->var;
-				reason = row_targets_reason(w, func, row);
-				if (reason != NULL)
-					return reason;
+				/* into scalars, or into a record declared record */
+				if (fs->var->dtype == PLPGSQL_DTYPE_REC)
+				{
+					if (((PLpgSQL_rec *) fs->var)->rectypeid != RECORDOID)
+						return "fors:target";
+				}
+				else
+				{
+					reason = row_targets_reason(w, func,
+												(PLpgSQL_row *) fs->var);
+					if (reason != NULL)
+						return reason;
+				}
 				reason = scope_sql(w, fs->query, PJ_SQL_FORS);
 				if (reason != NULL)
 					return reason;
 				((PjExpr *) llast(w->scope->exprs))->fors_stmt = fs;
-				frame_push(&w->frames, fs->label, true, false)->fors = true;
+				frame = frame_push(&w->frames, fs->label, true, false);
+				frame->fors = true;
 				reason = walk_stmts(w, fs->body);
 				frame_pop(&w->frames);
 				return reason;
@@ -480,6 +492,16 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 					if (ret->retvarno != func->out_param_varno)
 						return "datum:record";
 					return out_row_reason(func, ret->retvarno);
+				}
+				if (ret->retvarno >= 0 &&
+					func->datums[ret->retvarno]->dtype == PLPGSQL_DTYPE_REC)
+				{
+					PLpgSQL_rec *rec = (PLpgSQL_rec *) func->datums[ret->retvarno];
+
+					/* a record as a composite result, which has no expression */
+					if (!func->fn_retistuple || rec->rectypeid != RECORDOID)
+						return "datum:record";
+					return NULL;
 				}
 				if (ret->retvarno >= 0)
 				{
@@ -622,6 +644,12 @@ walk_block(PjScopeWalk *w, PLpgSQL_stmt_block *block)
 		int			dno = block->initvarnos[i];
 		PLpgSQL_var *var;
 		PjPos	   *pos = &w->scope->pos[func->nstatements + 1 + dno];
+
+		/* a record without a default starts as NULL, which cannot fail */
+		if (func->datums[dno]->dtype == PLPGSQL_DTYPE_REC &&
+			((PLpgSQL_rec *) func->datums[dno])->rectypeid == RECORDOID &&
+			((PLpgSQL_rec *) func->datums[dno])->default_val == NULL)
+			continue;
 
 		reason = var_reason(func, dno);
 		if (reason != NULL)
@@ -1135,8 +1163,8 @@ plllvm_pj_harvest(PLpgSQL_function *func, const PjScope *scope, PjHarvest *h)
 }
 
 /*
- * An SQL statement: the datums it names must be variables we keep in a slot, as
- * a record cannot be a parameter yet
+ * An SQL statement: the datums it names must be variables we keep in a slot,
+ * or fields of records
  */
 static const char *
 harvest_sql(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
@@ -1151,6 +1179,9 @@ harvest_sql(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 	{
 		PLpgSQL_datum *datum = func->datums[dno];
 
+		/* a record as a whole is not admitted as a parameter yet */
+		if (datum->dtype == PLPGSQL_DTYPE_RECFIELD)
+			continue;
 		if (pj_var(h, func, dno) == NULL)
 		{
 			if (datum->dtype == PLPGSQL_DTYPE_VAR ||
@@ -1206,6 +1237,8 @@ harvest_expr(PLpgSQL_function *func, PjHarvest *h, PjEnv *env, PjExpr *pe,
 
 	if (move)
 		pe->path = PJ_PATH_MOVE;
+	else if (IsA(tree, Param) && record_param(func, (Param *) tree))
+		pe->path = PJ_PATH_DATUM;
 	else
 	{
 		PjParams	params = {func, h, NULL};
@@ -1578,9 +1611,51 @@ env_init(PjEnv *env, PLpgSQL_function *func, PjHarvest *h)
 }
 
 /*
+ * A record or a field of one: read from the stand-in, not from a slot.  The
+ * read/write twin of a variable is numbered past the datums.
+ */
+static bool
+record_param(PLpgSQL_function *func, const Param *p)
+{
+	return p->paramkind == PARAM_EXTERN && p->paramid <= func->ndatums &&
+		plllvm_pj_standin_datum(func->datums[p->paramid - 1]);
+}
+
+/* the field of a record, which exec_eval_datum() may raise for */
+static bool
+recfield_param(PLpgSQL_function *func, const Param *p)
+{
+	return record_param(func, p) &&
+		func->datums[p->paramid - 1]->dtype == PLPGSQL_DTYPE_RECFIELD;
+}
+
+/*
+ * A record or a field of one by plllvm_pj_datum(), with the type that is
+ * expected of it, or InvalidOid
+ */
+static void
+record_value(plllvm_ir *ir, int dno, Oid expected, const char **datum,
+			 const char **isnull)
+{
+	const char *raw = plllvm_ir_tmp(ir);
+	const char *flag = plllvm_ir_tmp(ir);
+	const char *null = plllvm_ir_tmp(ir);
+
+	plllvm_ir_declare(ir, "declare i64 @plllvm_pj_datum(ptr, i32, i32)");
+	plllvm_ir_emit(ir, "%s = call i64 @plllvm_pj_datum(ptr %%ctx, i32 %d, i32 %u)",
+				   raw, dno, expected);
+	plllvm_ir_emit(ir, "%s = load i8, ptr %s", flag,
+				   field_ptr(ir, "%ctx", offsetof(PjCtx, isnull)));
+	plllvm_ir_emit(ir, "%s = icmp ne i8 %s, 0", null, flag);
+	*datum = raw;
+	*isnull = null;
+}
+
+/*
  * A Param is compilable when the interpreter would read one of our slots:
  * a variable of the type of the Param, not an array, which the executor must
- * be given read-only
+ * be given read-only.  Or when it is the field of a record, whose type is
+ * checked when it is read.
  */
 static bool
 param_check(plllvm_expr_env *base, const Param *p, StringInfo facts)
@@ -1590,10 +1665,13 @@ param_check(plllvm_expr_env *base, const Param *p, StringInfo facts)
 
 	if (p->paramkind != PARAM_EXTERN)
 		return false;
-	var = pj_var(env->h, env->func, p->paramid - 1);
-	if (var == NULL || var->datatype->typoid != p->paramtype ||
-		var->datatype->typisarray)
-		return false;
+	if (!recfield_param(env->func, p))
+	{
+		var = pj_var(env->h, env->func, p->paramid - 1);
+		if (var == NULL || var->datatype->typoid != p->paramtype ||
+			var->datatype->typisarray)
+			return false;
+	}
 	appendStringInfo(facts, "%d:%u ", p->paramid, p->paramtype);
 	return true;
 }
@@ -1602,11 +1680,19 @@ static void
 param_emit(plllvm_expr_env *base, plllvm_ir *ir, const Param *p,
 		   plllvm_value *out)
 {
-	const char *value = plllvm_ir_tmp(ir);
-	const char *isnull = plllvm_ir_tmp(ir);
+	PjEnv	   *env = (PjEnv *) base->arg;
+	const char *value;
+	const char *isnull;
 
-	plllvm_ir_emit(ir, "%s = load i64, ptr %%v%d", value, p->paramid - 1);
-	plllvm_ir_emit(ir, "%s = load i1, ptr %%n%d", isnull, p->paramid - 1);
+	if (recfield_param(env->func, p))
+		record_value(ir, p->paramid - 1, p->paramtype, &value, &isnull);
+	else
+	{
+		value = plllvm_ir_tmp(ir);
+		isnull = plllvm_ir_tmp(ir);
+		plllvm_ir_emit(ir, "%s = load i64, ptr %%v%d", value, p->paramid - 1);
+		plllvm_ir_emit(ir, "%s = load i1, ptr %%n%d", isnull, p->paramid - 1);
+	}
 	unbox(ir, value, isnull, p->paramtype, out);
 }
 
@@ -2055,8 +2141,9 @@ funcs_walker(Node *node, List **funcs)
 }
 
 /*
- * Collect the datums of the Params of a tree; true if one is not a variable
- * of the function that the compiled code keeps in a slot
+ * Collect the datums of the Params of a tree that the compiled code keeps in a
+ * slot; true if one is neither such a variable of the function nor a record or
+ * a field of one, which the executor reads from the stand-in
  */
 static bool
 params_walker(Node *node, PjParams *ctx)
@@ -2070,6 +2157,8 @@ params_walker(Node *node, PjParams *ctx)
 		PLpgSQL_var *var = p->paramkind == PARAM_EXTERN ?
 			pj_var(ctx->h, ctx->func, p->paramid - 1) : NULL;
 
+		if (record_param(ctx->func, p))
+			return false;
 		if (var == NULL || var->datatype->typoid != p->paramtype)
 			return true;
 		ctx->ids = bms_add_member(ctx->ids, p->paramid - 1);
@@ -2424,6 +2513,13 @@ emit_block(PjEmit *em, PLpgSQL_stmt_block *block)
 		int			dno = block->initvarnos[i];
 		PLpgSQL_var *var = (PLpgSQL_var *) func->datums[dno];
 
+		if (func->datums[dno]->dtype == PLPGSQL_DTYPE_REC)
+		{
+			plllvm_ir_declare(em->ir, "declare void @plllvm_pj_rec_init(ptr, i32)");
+			plllvm_ir_emit(em->ir, "call void @plllvm_pj_rec_init(ptr %%ctx, i32 %d)",
+						   dno);
+			continue;
+		}
 		set_pos(em, var->default_val != NULL ? em->h->nbase + em->next_expr :
 				func->nstatements + 1 + dno);
 		if (var->datatype->typbyval)
@@ -2753,7 +2849,8 @@ cond_may_raise(PjEmit *em)
 	if (pe->h1 != PJ_H1_READY)
 		return false;
 	return expr_path(em, pe) == PJ_PATH_BOXED ||
-		(pe->path == PJ_PATH_NATIVE && may_raise((Node *) pe->tree, NULL));
+		((pe->path == PJ_PATH_NATIVE || pe->path == PJ_PATH_DATUM) &&
+		 may_raise((Node *) pe->tree, em->func));
 }
 
 static bool
@@ -2765,6 +2862,9 @@ may_raise(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Param:
+			if (recfield_param((PLpgSQL_function *) context, (Param *) node))
+				return true;
+			break;
 		case T_Const:
 		case T_BoolExpr:
 		case T_NullTest:
@@ -2942,10 +3042,11 @@ emit_into_store(PjEmit *em, PLpgSQL_row *row, int index)
 }
 
 /*
- * exec_stmt_fors() with scalar targets.  plllvm_pj_fors_open() opens the portal
- * and moves the first row, _next() the next ones, and every edge out of the
- * loop calls _close().  FOUND is set before the close: the close of a portal
- * of a query that does not write cannot change it.
+ * exec_stmt_fors() with scalar targets or a record.  plllvm_pj_fors_open()
+ * opens the portal and moves the first row, _next() the next ones: to a record
+ * by themselves, to scalars as values that the code stores.  Every edge out of
+ * the loop calls _close().  FOUND is set before the close: the close of a
+ * portal of a query that does not write cannot change it.
  */
 static void
 emit_fors(PjEmit *em, PLpgSQL_stmt_fors *stmt)
@@ -2953,7 +3054,8 @@ emit_fors(PjEmit *em, PLpgSQL_stmt_fors *stmt)
 	plllvm_ir  *ir = em->ir;
 	int			index = em->next_expr++;
 	const PjExpr *pe = list_nth(em->h->exprs, index);
-	PLpgSQL_row *row = (PLpgSQL_row *) stmt->var;
+	PLpgSQL_row *row = stmt->var->dtype == PLPGSQL_DTYPE_ROW ?
+		(PLpgSQL_row *) stmt->var : NULL;
 	const char *body = plllvm_ir_label(ir);
 	const char *next = plllvm_ir_label(ir);
 	const char *more = plllvm_ir_label(ir);
@@ -3000,7 +3102,8 @@ emit_fors(PjEmit *em, PLpgSQL_stmt_fors *stmt)
 				   rc, index);
 	em->nboxed++;
 	/* the targets: the first row, or NULLs for none */
-	emit_into_store(em, row, index);
+	if (row != NULL)
+		emit_into_store(em, row, index);
 	plllvm_ir_emit(ir, "%s = icmp ne i32 %s, 0", taken, rc);
 	branch_if(em, taken, body, zero);
 
@@ -3028,7 +3131,8 @@ emit_fors(PjEmit *em, PLpgSQL_stmt_fors *stmt)
 		branch_if(em, taken2, more, done_true);
 	}
 	begin_block(em, more);
-	emit_into_store(em, row, index);
+	if (row != NULL)
+		emit_into_store(em, row, index);
 	branch(em, body);
 
 	begin_block(em, zero);
@@ -3108,6 +3212,12 @@ emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt)
 	if (stmt->retvarno >= 0 &&
 		em->func->datums[stmt->retvarno]->dtype == PLPGSQL_DTYPE_ROW)
 		return_row(em, &datum);
+	else if (stmt->retvarno >= 0 &&
+			 em->func->datums[stmt->retvarno]->dtype == PLPGSQL_DTYPE_REC)
+	{
+		record_value(ir, stmt->retvarno, InvalidOid, &datum, &isnull);
+		return_tuple(em, &datum, isnull, RECORDOID);
+	}
 	else if (stmt->retvarno >= 0)
 		expr_value(em, stmt, &datum, &isnull);
 	else if (stmt->expr != NULL)
@@ -3372,13 +3482,22 @@ expr_value(PjEmit *em, const void *owner, const char **datum,
 
 		/* the position of an expression that can raise names it */
 		if ((expr_path(em, pe) == PJ_PATH_BOXED ||
-			 may_raise((Node *) pe->tree, NULL)) &&
+			 may_raise((Node *) pe->tree, em->func)) &&
 			em->cur != em->h->nbase + index)
 			set_pos(em, em->h->nbase + index);
 
 		if (expr_path(em, pe) == PJ_PATH_BOXED)
 		{
 			boxed_value(em, index, pe, datum, isnull);
+			if (pe->cast_tree == NULL)
+				return;
+			unbox(ir, *datum, *isnull, pe->type, &val);
+		}
+		else if (pe->path == PJ_PATH_DATUM)
+		{
+			Param	   *p = (Param *) pe->tree;
+
+			record_value(ir, p->paramid - 1, p->paramtype, datum, isnull);
 			if (pe->cast_tree == NULL)
 				return;
 			unbox(ir, *datum, *isnull, pe->type, &val);
@@ -3489,10 +3608,17 @@ spill_params(PjEmit *em, const char *params, const Bitmapset *set, int rw)
 
 	while ((dno = bms_next_member(set, dno)) >= 0)
 	{
-		const char *value = plllvm_ir_tmp(ir);
-		const char *n = plllvm_ir_tmp(ir);
-		const char *z = plllvm_ir_tmp(ir);
+		const char *value;
+		const char *n;
+		const char *z;
 		size_t		at = dno * sizeof(ParamExternData);
+
+		/* a field of a record has no slot here: its readers fetch it */
+		if (pj_var(em->h, em->func, dno) == NULL)
+			continue;
+		value = plllvm_ir_tmp(ir);
+		n = plllvm_ir_tmp(ir);
+		z = plllvm_ir_tmp(ir);
 
 		plllvm_ir_emit(ir, "%s = load i64, ptr %%v%d", value, dno);
 		plllvm_ir_emit(ir, "%s = load i1, ptr %%n%d", n, dno);

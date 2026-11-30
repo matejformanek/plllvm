@@ -30,6 +30,7 @@ struct plllvm_path;
 #include "plllvm_jit.h"
 
 struct PLpgSQL_function;
+struct PLpgSQL_datum;
 struct PLpgSQL_expr;
 struct PLpgSQL_execstate;
 struct PLpgSQL_plugin;
@@ -160,6 +161,8 @@ typedef struct PjSql
 	bool		mod;			/* a command that writes: as STRICT */
 	int			ntargets;		/* the variables of the INTO, by datum */
 	int		   *targets;
+	int			rec;			/* the record a FOR assigns its rows to, or -1 */
+	bool		has_standin;	/* a datum of the stand-in is among paramnos */
 	int			ncols;			/* the columns of the result when admitted */
 	Oid		   *coltypes;
 	int32	   *coltypmods;
@@ -184,7 +187,9 @@ typedef enum PjPath
 	PJ_PATH_MOVE,				/* copy the Datum of a variable or constant */
 	PJ_PATH_NATIVE,				/* the expression compiler */
 	PJ_PATH_FOLD,				/* a constant, cast when we translated */
-	PJ_PATH_BOXED				/* the executor, on a copy of PL/pgSQL's tree */
+	PJ_PATH_BOXED,				/* the executor, on a copy of PL/pgSQL's tree */
+	PJ_PATH_DATUM				/* a record or a field of one, read from the
+								 * stand-in */
 } PjPath;
 
 /*
@@ -303,6 +308,8 @@ typedef struct PjPortalState
 	SPITupleTable *tuptab;		/* the batch that is moved from */
 	uint64		n;				/* its rows ... */
 	uint64		i;				/* ... and the one moved last */
+	uint64		prev_id;		/* of the descriptor of the record last made
+								 * for a row (plllvm_pj_rec_store()) */
 } PjPortalState;
 
 /* a boxed expression's executor state, per level of one frame's activation */
@@ -414,14 +421,18 @@ extern void plllvm_pj_xact_callback(XactEvent event);
 
 /* plllvm_pj_rc.c */
 extern struct PLpgSQL_execstate *plllvm_pj_estate(PjLevel *lv, PjHarvest *h);
-extern void plllvm_pj_estate_reset(PjLevel *lv);
-extern void plllvm_pj_param_compile(ParamListInfo params, Param *param,
-									ExprState *state, Datum *resv,
-									bool *resnull);
+extern void plllvm_pj_estate_reset(PjLevel *lv, const PjHarvest *h);
+extern bool plllvm_pj_standin_datum(const struct PLpgSQL_datum *datum);
+extern void plllvm_pj_list_hook(ParamListInfo li,
+								struct PLpgSQL_execstate *estate,
+								struct PLpgSQL_expr *expr);
+extern void plllvm_pj_rec_store(PjCtx *ctx, int dno, HeapTuple tup,
+								TupleDesc desc, uint64 *prev_id);
 
 /* plllvm_plpgsql.c */
 extern struct PLpgSQL_plugin *plllvm_pj_plugin(void);
 extern ParamCompileHook plllvm_pj_stock_compile(void);
+extern ParamFetchHook plllvm_pj_stock_fetch(void);
 
 /* plllvm_pj_translate.c */
 extern void plllvm_pj_scope(struct PLpgSQL_function *func, PjScope *scope);

@@ -36,6 +36,25 @@ SELECT pfo_re(11, 'x'), pfo_re(61, 'x'), pfo_re(0, 'x'), pfo_re(61, '1');
 SELECT pj_delta(4, 0, NULL, 0, 0, NULL, 76, 0);
 RESET plllvm.debug_inject;
 
+-- records: the analysis again types each field from the record that the loop
+-- has just filled, also at the open of a nested loop
+CREATE FUNCTION pfo_rec(n int) RETURNS text LANGUAGE plpgsql_jit AS $$
+DECLARE r record; x record; c int; s text := '';
+BEGIN
+  FOR r IN SELECT g AS a, 'r' || g AS b FROM generate_series(1, n) g LOOP
+    SELECT count(*)::int INTO c FROM pfo_one WHERE k <= r.a AND tag <> r.b;
+    FOR x IN SELECT r.b || c AS b FROM pfo_one LOOP s := s || x.b; END LOOP;
+  END LOOP;
+  RETURN s;
+END $$;
+SELECT pfo_rec(3), pfo_rec(3), pfo_rec(3);
+SET plllvm.debug_inject = pj_sql_replan;
+SELECT pj_mark() \gset
+SELECT pfo_rec(11);
+SELECT pj_delta(1, 0, NULL, 0, 0, NULL, 23);
+SELECT pj_expect('pfo_rec(integer)', 'compiled') \gset
+RESET plllvm.debug_inject;
+
 -- a privilege lost inside the query: the next fetch, whether the open's or a
 -- later batch's, finds it and raises 42501 at once, as for a statement (see
 -- pj_sql_once); PL/pgSQL keeps the state it built and answers.  The callee

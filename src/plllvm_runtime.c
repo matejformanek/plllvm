@@ -79,6 +79,8 @@ const plllvm_host_symbol plllvm_host_symbols[] =
 	{"plllvm_pj_fors_open", (void *) plllvm_pj_fors_open},
 	{"plllvm_pj_fors_next", (void *) plllvm_pj_fors_next},
 	{"plllvm_pj_fors_close", (void *) plllvm_pj_fors_close},
+	{"plllvm_pj_datum", (void *) plllvm_pj_datum},
+	{"plllvm_pj_rec_init", (void *) plllvm_pj_rec_init},
 	{"plllvm_keep", (void *) plllvm_keep},
 	{"plllvm_scratch_reset", (void *) plllvm_scratch_reset},
 	{"plllvm_rt_site_call", (void *) plllvm_rt_site_call},

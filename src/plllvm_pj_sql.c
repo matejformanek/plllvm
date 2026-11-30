@@ -30,7 +30,10 @@
  *
  * 3) A statement's parameter list holds the variables the statement names and
  *    "no such parameter" in every other slot, as plpgsql_param_fetch() answers.
- *    It has no hooks, so it can be serialized for a parallel worker.
+ *    It has no hooks, but for a statement that names a field of a record: that
+ *    list has those of plllvm_pj_list_hook() (plllvm_pj_rc.c), whose
+ *    paramFetch a copy for a portal or a parallel worker calls, as with a list
+ *    of PL/pgSQL.
  *
  * 4) SELECT INTO is exec_stmt_execsql() after the call: the number of rows,
  *    STRICT, the extra checks, FOUND, and the move of the first row into the
@@ -62,6 +65,7 @@
 #include "plpgsql.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/expandedrecord.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -619,21 +623,31 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 	}
 	if (pe->fors_stmt != NULL)
 	{
-		const char *reason;
-
 		/* a portal that writes runs its command at the first fetch */
 		if (facts.writes || sql_cmd_writes(psrc))
 			return "fors:writes";
-		reason = sql_into_admit(func, psrc, (PLpgSQL_row *) pe->fors_stmt->var);
-		if (reason != NULL)
-			return reason;
+
+		/* a record takes any row, as it is */
+		if (pe->fors_stmt->var->dtype == PLPGSQL_DTYPE_ROW)
+		{
+			const char *reason;
+
+			reason = sql_into_admit(func, psrc,
+									(PLpgSQL_row *) pe->fors_stmt->var);
+			if (reason != NULL)
+				return reason;
+		}
 	}
 
 	oldcxt = MemoryContextSwitchTo(h->cxt);
 	sql = palloc0_object(PjSql);
 	sql->expr = expr;
 	sql->kind = pe->sql_kind;
-	if ((stmt != NULL && stmt->into) || pe->fors_stmt != NULL)
+	sql->rec = -1;
+	if (pe->fors_stmt != NULL &&
+		pe->fors_stmt->var->dtype == PLPGSQL_DTYPE_REC)
+		sql->rec = pe->fors_stmt->var->dno;
+	else if ((stmt != NULL && stmt->into) || pe->fors_stmt != NULL)
 	{
 		PLpgSQL_row *row = stmt != NULL ? (PLpgSQL_row *) stmt->target :
 			(PLpgSQL_row *) pe->fors_stmt->var;
@@ -655,6 +669,11 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 		}
 	}
 	sql->paramnos = bms_copy(expr->paramnos);
+	for (int dno = -1; (dno = bms_next_member(sql->paramnos, dno)) >= 0;)
+	{
+		if (plllvm_pj_standin_datum(func->datums[dno]))
+			sql->has_standin = true;
+	}
 	sql->plansource = psrc;
 	sql->has_view = facts.has_view;
 
@@ -897,7 +916,8 @@ plllvm_pj_sql_finish(PjCtx *ctx)
 /*
  * The parameters of statement idx, for the compiled code to fill: the value
  * and the null flag of each variable the statement names.  Made once per level
- * and statement, since the same variables are named at every call.
+ * and statement, since the same variables are named at every call.  A field of
+ * a record has no value there: the list's hooks read it.
  */
 void *
 plllvm_pj_sql_params(PjCtx *ctx, int32 idx)
@@ -926,6 +946,8 @@ plllvm_pj_sql_params(PjCtx *ctx, int32 idx)
 			li->params[dno].ptype = h->ptypes[dno];
 			li->params[dno].pflags = PARAM_FLAG_CONST;
 		}
+		if (pe->sql->has_standin)
+			plllvm_pj_list_hook(li, plllvm_pj_estate(lv, h), pe->sql->expr);
 		MemoryContextSwitchTo(oldcxt);
 		slot->sql_params = li;
 	}
@@ -1357,7 +1379,11 @@ fors_fetch(PjPortalState *ps, long count)
 static void
 fors_move(PjCtx *ctx, PjSql *sql, PjSlot *slot, PjPortalState *ps)
 {
-	if (ps->n > 0)
+	if (sql->rec >= 0)
+		plllvm_pj_rec_store(ctx, sql->rec,
+							ps->n > 0 ? ps->tuptab->vals[ps->i] : NULL,
+							ps->tuptab->tupdesc, &ps->prev_id);
+	else if (ps->n > 0)
 		sql_move_row(ctx, sql, slot, ps->tuptab, (int) ps->i);
 	else
 		sql_move_row(ctx, sql, slot, NULL, -1);
@@ -1419,6 +1445,8 @@ plllvm_pj_fors_open(PjCtx *ctx, int32 idx)
 	}
 	ps = slot->portal;
 	ps->tuptab = NULL;
+	/* as exec_for_query(): the first row of an execution makes the record */
+	ps->prev_id = INVALID_TUPLEDESC_IDENTIFIER;
 
 	/* only the open can analyse the query again */
 	save = estate_enter(ctx, func);
