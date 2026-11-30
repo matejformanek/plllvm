@@ -235,21 +235,22 @@ with labels, `RETURN`, `RAISE` without `USING`, and `SELECT` *expression*
 `INTO` one variable, the form PL/pgSQL evaluates without SPI, `PERFORM`, a
 statement with no `INTO` and `SELECT INTO` of scalar variables (one or several,
 `STRICT` or not, the columns of the type of the variables; a record target is
-declined), `FOR` over a query with scalar targets (the rows from a portal
-on PL/pgSQL's plan, in batches as PL/pgSQL takes them), and `INSERT`, `UPDATE` and `DELETE`, with `RETURNING INTO` of scalar
-variables, run by SPI on PL/pgSQL's own plan (no VOLATILE function but the
-built-in ones that change no plan input, not under `#variable_conflict
-use_column` or `#print_strict_params on`, and a table that is written has no
-trigger, rule, cascading foreign-key action, VOLATILE check constraint that
-the query shows,
-children, partitions or foreign wrapper; `MERGE` is declined),
-with arguments and variables of a type passed by value that is no domain, or
-of a built-in base type passed by reference (`text`, `varchar`, `numeric`,
-`name`, `uuid`, `interval`, `bytea`, `jsonb`, ...), or an array of one, and
-a result of any type that no variable holds, OUT parameters (one or several,
-`INOUT` of a scalar) and a composite result from a row expression, with the
-conversion to the declared type that PL/pgSQL makes (no record variables, no
-composite or domain OUT parameter, also among several, and no domain over a
+declined), `FOR` over a query with scalar targets or into a `record` (the rows
+from a portal on PL/pgSQL's plan, in batches as PL/pgSQL takes them; the fields
+of such a variable in expressions and statements, see `docs/architecture.md`),
+and `INSERT`, `UPDATE` and `DELETE`, with `RETURNING INTO` of scalar variables,
+run by SPI on PL/pgSQL's own plan (no VOLATILE function but the built-in ones
+that change no plan input, not under `#variable_conflict use_column` or
+`#print_strict_params on`, and a table that is written has no trigger, rule,
+cascading foreign-key action, VOLATILE check constraint that the query shows,
+children, partitions or foreign wrapper; `MERGE` is declined), with arguments
+and variables of a type passed by value that is no domain, or of a built-in
+base type passed by reference (`text`, `varchar`, `numeric`, `name`, `uuid`,
+`interval`, `bytea`, `jsonb`, ...), or an array of one, and a result of any
+type that no variable holds, OUT parameters (one or several, `INOUT` of a
+scalar) and a composite result from a row expression, with the conversion to
+the declared type that PL/pgSQL makes (no composite or domain OUT parameter,
+also among several, and no domain over a
 composite type). An expression is a bare
 variable or constant, or one of `bool`, `int4`, `int8` and `float8` as in the
 expression JIT; any other expression that PL/pgSQL plans as simple, calls of
@@ -352,7 +353,8 @@ collation does. The prefix `plllvm.` is reserved.
   fmgr hook's decision (`FmgrHookIsNeeded`, e.g. after `SECURITY LABEL`) is
   taken only when a site is rebuilt.
 * SQL: `PERFORM`, `SELECT INTO`, `FOR` over a query, `INSERT`, `UPDATE` and
-  `DELETE`; no cursors, no `FOR` over `EXECUTE` or with a record target, `MERGE`, other commands or dynamic SQL. "Plain SELECT" is checked
+  `DELETE`; no cursors, no `FOR` over `EXECUTE` or into a record of a named
+  type, `MERGE`, other commands or dynamic SQL. "Plain SELECT" is checked
   at the top level only, so a VOLATILE function may run `FOR UPDATE` in a
   subquery (a STABLE one is refused by SPI's read-only check).
 * A compiled call locks the tables its `INSERT`, `UPDATE` and `DELETE`
