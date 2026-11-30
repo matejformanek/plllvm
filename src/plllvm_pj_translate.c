@@ -1011,6 +1011,9 @@ plllvm_pj_harvest(PLpgSQL_function *func, const PjScope *scope, PjHarvest *h)
 	h->pos[h->exit_pos].expr = -1;
 	h->fori = list_copy(scope->fori);
 	h->rettype = func->fn_rettype;
+	h->func = func;
+	for (int dno = 0; dno < func->ndatums; dno++)
+		h->has_rec |= func->datums[dno]->dtype == PLPGSQL_DTYPE_REC;
 	if (func->out_param_varno >= 0 &&
 		func->datums[func->out_param_varno]->dtype == PLPGSQL_DTYPE_ROW)
 		h->rowdesc = CreateTupleDescCopy(((PLpgSQL_row *)

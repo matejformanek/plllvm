@@ -308,8 +308,6 @@ PjRouteKey
 PjSaved
 PjScope
 PjScopeWalk
-PjShadow
-PjShadowSave
 PjSite
 PjSiteDesc
 PjSiteKind

@@ -53,6 +53,7 @@
 #include "plllvm_expr.h"
 #include "plllvm_ir.h"
 #include "plllvm_jit.h"
+#include "plllvm_pj.h"
 
 /* plpgsql_param_compile chooses one of six paramfuncs */
 #define MAX_PARAMFUNCS	6
@@ -221,16 +222,41 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 			prev_plugin->func_setup(estate, func);
 	}
 
+	/*
+	 * The first hook we see is PL/pgSQL's.  plpgsql_jit calls it too,
+	 * whatever plllvm.expr_jit says.
+	 */
+	if (orig_compile == NULL && params->paramCompile != param_compile)
+		orig_compile = params->paramCompile;
+
 	/* a worker gets its own ExprStates, for one query */
 	if (!plllvm_expr_jit || paramfunc_conflict || IsParallelWorker())
 		return;
 
-	/* the first hook we see is PL/pgSQL's; leave any other alone */
-	if (orig_compile == NULL && params->paramCompile != param_compile)
-		orig_compile = params->paramCompile;
+	/* leave any other hook alone */
 	if (params->paramCompile != NULL &&
 		params->paramCompile == orig_compile)
 		params->paramCompile = param_compile;
+}
+
+/*
+ * For plpgsql_jit (plllvm_pj_rc.c): our plugin struct, in which PL/pgSQL
+ * stores its functions at the setup of every execution, and its paramCompile.
+ * Compiled code runs only while we are alone in the slot
+ * (plllvm_plpgsql_foreign_plugin()) and after an interpreted call of its
+ * function, so both are there.
+ */
+PLpgSQL_plugin *
+plllvm_pj_plugin(void)
+{
+	return &plugin;
+}
+
+ParamCompileHook
+plllvm_pj_stock_compile(void)
+{
+	Assert(orig_compile != NULL);
+	return orig_compile;
 }
 
 /*

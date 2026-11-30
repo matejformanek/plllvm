@@ -15,7 +15,7 @@ CREATE TABLE pfo_one (k int);
 INSERT INTO pfo_one VALUES (1);
 ANALYZE pfo_one;
 
--- the shadow estate: the open of the portal analyses the query again, and
+-- the stand-in estate: the open of the portal analyses the query again, and
 -- reads the variables through the hooks of PL/pgSQL (pj_sql_replan does it at
 -- every open, and resets every plan, so the function has no expression of
 -- its own that would miss)

@@ -21,7 +21,7 @@ CREATE FUNCTION pso_try(q text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN EXECUTE q; RETURN 'ok';
 EXCEPTION WHEN others THEN RETURN SQLSTATE || ' ' || SQLERRM; END $$;
 
--- the shadow estate: a statement analysed again inside the call reads the
+-- the stand-in estate: a statement analysed again inside the call reads the
 -- variables through the hooks of PL/pgSQL.  pj_sql_replan analyses it again at
 -- every execution; it resets every plan, so a function with an expression of
 -- its own would miss at its next call, and this one returns its argument.

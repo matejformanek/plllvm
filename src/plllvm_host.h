@@ -169,6 +169,9 @@ extern int32 plllvm_pj_fors_open(struct PjCtx *ctx, int32 idx);
 extern int32 plllvm_pj_fors_next(struct PjCtx *ctx, int32 idx);
 extern void plllvm_pj_fors_close(struct PjCtx *ctx, int32 idx);
 
+/* a record or a field of one, from the stand-in (plllvm_pj_rc.c) */
+extern Datum plllvm_pj_datum(struct PjCtx *ctx, int32 dno, Oid expected);
+
 /* a value for an INTO target, as plllvm_pj_sql_out() has them */
 typedef struct PjSqlOut
 {

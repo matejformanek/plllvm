@@ -31,6 +31,8 @@ struct plllvm_path;
 
 struct PLpgSQL_function;
 struct PLpgSQL_expr;
+struct PLpgSQL_execstate;
+struct PLpgSQL_plugin;
 
 /* per backend; plllvm_pj_stats() */
 typedef struct plllvm_pj_counters
@@ -344,6 +346,7 @@ typedef struct PjLevel
 	ParamListInfo params;
 	PjSlot	   *slots;			/* by expression */
 	PjSiteSlot *sites;			/* by site */
+	struct PLpgSQL_execstate *estate;	/* the stand-in, under cxt, or NULL */
 	uint64		serial;			/* of the last call that used it */
 } PjLevel;
 
@@ -360,7 +363,8 @@ typedef struct PjHarvest
 	const char *soft_miss;		/* path of the last guard miss that is no
 								 * reason to translate again: a plan to be
 								 * made again, a table that is locked */
-	struct PjShadow *shadow;	/* the estate the parser hooks read */
+	struct PLpgSQL_function *func;
+	bool		has_rec;		/* true, when a datum of it is a record */
 	List	   *fori;
 	int			exit_pos;		/* of the conversion of a composite result */
 	Oid			rettype;		/* of the function */
@@ -407,6 +411,17 @@ extern void plllvm_pj_level_abort(PjCtx *ctx);
 extern void plllvm_pj_datums_release(PjCtx *ctx);
 extern void plllvm_pj_key_recheck(PjCtx *ctx, const PjExpr *pe);
 extern void plllvm_pj_xact_callback(XactEvent event);
+
+/* plllvm_pj_rc.c */
+extern struct PLpgSQL_execstate *plllvm_pj_estate(PjLevel *lv, PjHarvest *h);
+extern void plllvm_pj_estate_reset(PjLevel *lv);
+extern void plllvm_pj_param_compile(ParamListInfo params, Param *param,
+									ExprState *state, Datum *resv,
+									bool *resnull);
+
+/* plllvm_plpgsql.c */
+extern struct PLpgSQL_plugin *plllvm_pj_plugin(void);
+extern ParamCompileHook plllvm_pj_stock_compile(void);
 
 /* plllvm_pj_translate.c */
 extern void plllvm_pj_scope(struct PLpgSQL_function *func, PjScope *scope);
