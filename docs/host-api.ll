@@ -46,6 +46,13 @@ declare void @plllvm_check_stack()
 ; @plllvm_int4_from_int8 is int4(int8), @plllvm_int4_from_float8 is
 ; int4(float8).  Integer comparisons, int8(int4) and the conversions to
 ; float8 are plain IR: icmp, sext, sitofp.
+;
+; With plllvm.ops = copies (the default) they are plllvm's own bodies.  With
+; plllvm.ops = backend each calls the server's function of that name, int4pl()
+; and so on, which the compile inlines from bitcode of the server's source or,
+; without it, calls as it is.  The results, errors and SQLSTATEs are the same;
+; the names of that bitcode (int4pl, errfinish, ...) are then reserved: a body
+; may not define them, but for an internal definition.
 
 declare i32 @plllvm_int4_pl(i32 %val1, i32 %val2)
 declare i32 @plllvm_int4_mi(i32 %val1, i32 %val2)

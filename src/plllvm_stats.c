@@ -37,6 +37,18 @@ PG_FUNCTION_INFO_V1(plllvm_pj_ir);
 
 static bool resident_size(int64 *bytes);
 
+/* the state of the operators up to its first comma: what stays the same between runs */
+static char *
+first_field(const char *state)
+{
+	char	   *copy = pstrdup(state);
+	char	   *comma = strchr(copy, ',');
+
+	if (comma != NULL)
+		*comma = '\0';
+	return copy;
+}
+
 /*
  * The LLVM session of this backend; sets it up if needed
  */
@@ -45,8 +57,8 @@ plllvm_session_info(PG_FUNCTION_ARGS)
 {
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	plllvm_jit_session_info info;
-	Datum		values[11];
-	bool		nulls[11] = {0};
+	Datum		values[12];
+	bool		nulls[12] = {0};
 	int64		rss;
 
 	InitMaterializedSRF(fcinfo, 0);
@@ -79,6 +91,8 @@ plllvm_session_info(PG_FUNCTION_ARGS)
 	else
 		nulls[9] = true;
 	values[10] = Int64GetDatum(plllvm_spi_statements());
+	values[11] = CStringGetTextDatum(plllvm_regress_test_mode ?
+									 first_field(info.backend_bc) : info.backend_bc);
 
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
@@ -98,8 +112,8 @@ plllvm_code_cache(PG_FUNCTION_ARGS)
 
 	for (plllvm_jit_module *mod = plllvm_jit_modules(); mod; mod = mod->next)
 	{
-		Datum		values[20];
-		bool		nulls[20] = {0};
+		Datum		values[22];
+		bool		nulls[22] = {0};
 
 		if (OidIsValid(mod->owner_oid))
 			values[0] = ObjectIdGetDatum(mod->owner_oid);
@@ -139,6 +153,13 @@ plllvm_code_cache(PG_FUNCTION_ARGS)
 			values[19] = Float8GetDatum(mod->translate_ms);
 		else
 			nulls[19] = true;
+		if (mod->be_calls_left >= 0)
+		{
+			values[20] = Int32GetDatum(mod->be_calls_left);
+			values[21] = Int32GetDatum(mod->allocas_left);
+		}
+		else
+			nulls[20] = nulls[21] = true;
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}

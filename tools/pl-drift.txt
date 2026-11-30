@@ -22,3 +22,8 @@ src/pl/plpgsql/src/pl_exec.c do_cast_value a13d9dc3698a6e76
 src/pl/plpgsql/src/pl_exec.c exec_stmt_fors 9ea7f42e1c096bdb  # the order: open, loop, close
 src/pl/plpgsql/src/pl_exec.c exec_run_select dc8e0d46017a3b65  # the open of the portal on the plan, readonly, no scroll
 src/pl/plpgsql/src/pl_exec.c exec_for_query eabf4ceb9a21665b  # batches of 10 and 50, the NULL move, unpin, FOUND last
+
+# errsave_start() and errsave_finish() for a NULL context are ereport(ERROR),
+# which the helpers of src/plllvm_backend_bc.c rely on (plllvm.ops = backend)
+src/backend/utils/error/elog.c errsave_start 32ff7ceff9e1c380
+src/backend/utils/error/elog.c errsave_finish f20fcd7e9cea49f0

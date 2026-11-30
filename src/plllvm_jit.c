@@ -45,12 +45,14 @@
 #include "postgres.h"
 
 #include <dlfcn.h>
+#include <errno.h>
 #include <sys/stat.h>
 
 #include "jit/jit.h"
 #include "nodes/pg_list.h"
 #include "portability/instr_time.h"
 #include "storage/ipc.h"
+#include "utils/guc.h"
 #include "utils/memutils.h"
 
 #include "plllvm.h"
@@ -58,6 +60,7 @@
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
+#include <llvm-c/BitWriter.h>
 #include <llvm-c/Core.h>
 #include <llvm-c/Error.h>
 #include <llvm-c/ExecutionEngine.h>
@@ -92,6 +95,15 @@ static struct
 	LLVMTargetMachineRef tm;	/* for the passes */
 	LLVMOrcLLJITRef jit;
 	double		init_ms;
+
+	/* the operators of plllvm.ops = backend (see backend_load()) */
+	char	  **entries;		/* the server functions the helpers call */
+	int			nentries;		/* 0: the operators are the copies */
+	char	   *attr_cpu;		/* target attributes of plllvm_attr_template */
+	char	   *attr_features;
+	LLVMMemoryBufferRef backend_bc; /* curated bitcode, or NULL */
+	char	   *backend_state;	/* plllvm_session_info().backend_bc */
+	List	   *reserved;		/* names of the curated module */
 }			session;
 
 /* session lifetime allocations */
@@ -138,7 +150,12 @@ static char *diag_error = NULL;
 static bool compile(plllvm_jit_kind kind, Oid owner_oid, Oid collation,
 					const plllvm_path *path, int nargs, const char *ir,
 					int opt_level, plllvm_jit_result *result);
-static void types_bc_locate(char *path);
+static void bc_locate(char *path, const char *setting, const char *file);
+static int	bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
+					LLVMContextRef *ctx, LLVMModuleRef *mod, char **error);
+static char *stamp_layout_check(LLVMModuleRef mod, const char *major_name,
+								const char *layout_name, unsigned llvm_major);
+static char *backend_manifest(LLVMModuleRef mod);
 static char *types_module_check(LLVMModuleRef mod, unsigned llvm_major);
 static char *target_machine_create(void);
 static char *jit_create(void);
@@ -162,6 +179,12 @@ static bool user_ir_parse(LLVMContextRef ctx, const char *ir,
 						  plllvm_jit_result *result);
 static bool helpers_link(LLVMModuleRef umod, LLVMModuleRef hmod,
 						 plllvm_jit_result *result);
+static void backend_load(unsigned llvm_major);
+static bool backend_link(LLVMContextRef ctx, LLVMModuleRef umod, bool *linked,
+						 plllvm_jit_result *result);
+static void backend_left(LLVMModuleRef umod, plllvm_jit_result *result);
+static bool backend_reserved(const char *name);
+static bool entry_name(const char *name);
 static void symbols_internalize(LLVMModuleRef umod, const char *symbol,
 								LLVMAttributeRef *attrs, int nattrs);
 static bool ir_verify(LLVMModuleRef umod, plllvm_jit_result *result);
@@ -169,8 +192,8 @@ static void refs_apply(LLVMContextRef ctx, LLVMModuleRef umod, List *irrefs,
 					   plllvm_jit_kind kind, bool codegen, Oid collation,
 					   const plllvm_path *path, plllvm_refs **refs);
 static bool symbols_check(LLVMModuleRef umod, plllvm_jit_result *result);
-static bool ir_optimize(LLVMModuleRef umod, int opt_level, char **optimized_ir,
-						plllvm_jit_result *result);
+static bool ir_optimize(LLVMModuleRef umod, int opt_level, bool backend,
+						char **optimized_ir, plllvm_jit_result *result);
 static void code_emit(LLVMContextRef ctx, LLVMModuleRef umod,
 					  plllvm_jit_module *mod, LLVMOrcResourceTrackerRef *rt,
 					  plllvm_jit_result *result);
@@ -235,13 +258,13 @@ plllvm_jit_session_ensure(void)
 	instr_time	starttime;
 	instr_time	duration;
 	MemoryContext oldcxt;
-	LLVMMemoryBufferRef buf;
 	LLVMContextRef context;
 	LLVMModuleRef mod;
 	unsigned	major,
 				minor,
 				patch;
-	char	   *msg;
+	int			read_result;
+	char	   *read_error;
 	char	   *open_error = NULL;
 	bool		parse_failed = false;
 	char	   *parse_error = NULL;
@@ -256,7 +279,9 @@ plllvm_jit_session_ensure(void)
 											   "plllvm - jit context",
 											   ALLOCSET_DEFAULT_SIZES);
 
-	types_bc_locate(path);
+	bc_locate(path, plllvm_types_bc_path,
+			  plllvm_ops == PLLLVM_OPS_BACKEND ?
+			  "plllvm/plllvm_types_backend.bc" : "plllvm/plllvm_types.bc");
 
 	/* LLVM would read a FIFO or a device forever, and uninterruptibly */
 	if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
@@ -277,27 +302,15 @@ plllvm_jit_session_ensure(void)
 
 	LLVMGetVersion(&major, &minor, &patch);
 
-	if (LLVMCreateMemoryBufferWithContentsOfFile(path, &buf, &msg))
-		open_error = llvm_message(msg);
+	read_result = bc_read(path, "plllvm_types.bc", &session.types_bc, &context,
+						  &mod, &read_error);
+	if (read_result == 1)
+		open_error = read_error;
 	else
 	{
-		/*
-		 * LLVM may have mmap'd the file, and a reinstall that rewrites it in
-		 * place would then crash the next compile.  Keep a copy.
-		 */
-		session.types_bc =
-			LLVMCreateMemoryBufferWithMemoryRangeCopy(LLVMGetBufferStart(buf),
-													  LLVMGetBufferSize(buf),
-													  "plllvm_types.bc");
-		LLVMDisposeMemoryBuffer(buf);
-
-		/* without a handler, LLVM exits on a bitcode error */
-		context = LLVMContextCreate();
-		LLVMContextSetDiagnosticHandler(context, diag_handler, NULL);
-
-		if (LLVMParseBitcodeInContext2(context, session.types_bc, &mod))
-			parse_failed = true;
-		else
+		parse_failed = read_result == 2;
+		parse_error = read_error;
+		if (!parse_failed)
 		{
 			/* owned by the module */
 			session.triple = MemoryContextStrdup(plllvm_jit_cxt,
@@ -307,7 +320,6 @@ plllvm_jit_session_ensure(void)
 			incompatible = types_module_check(mod, major);
 			LLVMDisposeModule(mod);
 		}
-		parse_error = diag_error_take();
 		LLVMContextDispose(context);
 
 		if (!parse_failed && incompatible == NULL)
@@ -322,6 +334,11 @@ plllvm_jit_session_ensure(void)
 
 		if (parse_failed || incompatible != NULL || jit_error != NULL)
 			LLVMDisposeMemoryBuffer(session.types_bc);
+		else if (session.nentries > 0)
+			backend_load(major);
+		else if (plllvm_ops == PLLLVM_OPS_BACKEND)
+			session.backend_state = MemoryContextStrdup(plllvm_jit_cxt,
+														"refused: the types file has no operator manifest");
 	}
 
 	plllvm_leave_fatal_on_oom();
@@ -362,7 +379,14 @@ plllvm_jit_session_ensure(void)
 	oldcxt = MemoryContextSwitchTo(plllvm_jit_cxt);
 	session.llvm_version = psprintf("%u.%u.%u", major, minor, patch);
 	session.types_bc_path = pstrdup(path);
+	if (session.backend_state == NULL)
+		session.backend_state = pstrdup("off: the operators are the copies");
 	MemoryContextSwitchTo(oldcxt);
+
+	if (plllvm_ops == PLLLVM_OPS_BACKEND && session.backend_bc == NULL)
+		ereport(LOG,
+				(errmsg("plllvm: the operators call the server's own functions, %s",
+						session.backend_state)));
 
 	INSTR_TIME_SET_CURRENT(duration);
 	INSTR_TIME_SUBTRACT(duration, starttime);
@@ -401,6 +425,7 @@ plllvm_jit_get_session_info(plllvm_jit_session_info *info)
 	else
 		info->libllvm = NULL;
 	info->types_bc = pstrdup(session.types_bc_path);
+	info->backend_bc = pstrdup(session.backend_state);
 	info->init_ms = session.init_ms;
 	info->compiles = n_compiles[PLLLVM_JIT_FUNCTION];
 	info->compile_failures = n_failures[PLLLVM_JIT_FUNCTION];
@@ -657,17 +682,17 @@ plllvm_jit_modules(void)
 }
 
 /*
- * plllvm.types_bc_path, or else plllvm/plllvm_types.bc next to the loaded
+ * The path of a bitcode file: the setting, or file next to the plllvm
  * library, which need not be in $libdir (dynamic_library_path).
  */
 static void
-types_bc_locate(char *path)
+bc_locate(char *path, const char *setting, const char *file)
 {
 	Dl_info		info;
 
-	if (plllvm_types_bc_path != NULL && plllvm_types_bc_path[0] != '\0')
+	if (setting != NULL && setting[0] != '\0')
 	{
-		strlcpy(path, plllvm_types_bc_path, MAXPGPATH);
+		strlcpy(path, setting, MAXPGPATH);
 		return;
 	}
 
@@ -677,17 +702,164 @@ types_bc_locate(char *path)
 
 	strlcpy(path, info.dli_fname, MAXPGPATH);
 	get_parent_directory(path);
-	join_path_components(path, path, "plllvm/plllvm_types.bc");
+	join_path_components(path, path, file);
 }
 
+/*
+ * Read a bitcode file into a private copy of it, and parse the copy into a
+ * context of ours: LLVM may map the file, and a reinstall that rewrites it
+ * in place would then crash the next compile; and without a diagnostic
+ * handler it exits on a bitcode error.  Returns 0, or 1 with *error the
+ * reason the file could not be read, or 2 with *error why it does not parse
+ * or verify.  *copy is kept by the caller, *ctx and *mod (of a 0) are
+ * disposed by it.
+ */
+static int
+bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
+		LLVMContextRef *ctx, LLVMModuleRef *mod, char **error)
+{
+	LLVMMemoryBufferRef buf;
+	char	   *msg;
+	bool		failed;
+
+	*error = NULL;
+	if (LLVMCreateMemoryBufferWithContentsOfFile(path, &buf, &msg))
+	{
+		*error = llvm_message(msg);
+		return 1;
+	}
+	*copy = LLVMCreateMemoryBufferWithMemoryRangeCopy(LLVMGetBufferStart(buf),
+													  LLVMGetBufferSize(buf),
+													  name);
+	LLVMDisposeMemoryBuffer(buf);
+
+	diag_error_clear();
+	*ctx = LLVMContextCreate();
+	LLVMContextSetDiagnosticHandler(*ctx, diag_handler, NULL);
+	failed = LLVMParseBitcodeInContext2(*ctx, *copy, mod);
+	*error = diag_error_take();
+	if (failed)
+		return 2;
+
+	/* the reader does not verify, and an invalid module crashes later use */
+	failed = LLVMVerifyModule(*mod, LLVMReturnStatusAction, &msg);
+	if (failed)
+	{
+		*error = psprintf("invalid module: %s", first_line(msg));
+		LLVMDisposeModule(*mod);
+	}
+	LLVMDisposeMessage(msg);
+	return failed ? 2 : 0;
+}
+
+/*
+ * The checked accessors.  A bitcode file is data until it has been checked,
+ * and LLVM's C API does not check what it is asked: LLVMGetArrayLength2() of
+ * a pointer, LLVMGetAsString() of a zero or an element of a scalar fault or
+ * return garbage.  bc_read() verifies the module, and every constant of
+ * plllvm_types.bc or plllvm_backend.bc is read through these, which say no
+ * (false or NULL) to anything not of the type asked for, so that the caller
+ * refuses the file.  The elements of an array are checked by the caller, with
+ * const_int() or LLVMIsAFunction().
+ */
 static LLVMValueRef
-types_constant(LLVMModuleRef mod, const char *name)
+bc_init(LLVMModuleRef mod, const char *name)
 {
 	LLVMValueRef global = LLVMGetNamedGlobal(mod, name);
 
 	if (global == NULL || LLVMIsDeclaration(global))
 		return NULL;
 	return LLVMGetInitializer(global);
+}
+
+/* an integer constant of the given width */
+static bool
+const_int(LLVMValueRef c, unsigned width, uint64 *value)
+{
+	if (c == NULL || !LLVMIsAConstantInt(c) ||
+		LLVMGetTypeKind(LLVMTypeOf(c)) != LLVMIntegerTypeKind ||
+		LLVMGetIntTypeWidth(LLVMTypeOf(c)) != width)
+		return false;
+	*value = LLVMConstIntGetZExtValue(c);
+	return true;
+}
+
+/* the initializer of a global that is an array of min to max elements */
+static LLVMValueRef
+bc_array(LLVMModuleRef mod, const char *name, uint64 min, uint64 max)
+{
+	LLVMValueRef init = bc_init(mod, name);
+
+	if (init == NULL ||
+		LLVMGetTypeKind(LLVMTypeOf(init)) != LLVMArrayTypeKind ||
+		LLVMGetArrayLength2(LLVMTypeOf(init)) < min ||
+		LLVMGetArrayLength2(LLVMTypeOf(init)) > max)
+		return NULL;
+	return init;
+}
+
+/* a string constant, palloc'd, up to its first NUL; NULL if it is none */
+static char *
+bc_string(LLVMModuleRef mod, const char *name)
+{
+	LLVMValueRef init = bc_init(mod, name);
+	size_t		len;
+	const char *text;
+
+	if (init == NULL || !LLVMIsAConstantDataSequential(init) ||
+		!LLVMIsConstantString(init))
+		return NULL;
+	text = LLVMGetAsString(init, &len);
+
+	return pnstrdup(text, strnlen(text, len));
+}
+
+/* a string attribute of a function, palloc'd, "" if it has none */
+static char *
+attr_value(LLVMValueRef fn, const char *kind)
+{
+	LLVMAttributeRef a = LLVMGetStringAttributeAtIndex(fn, LLVMAttributeFunctionIndex,
+													   kind, strlen(kind));
+	unsigned	len = 0;
+	const char *v = a ? LLVMGetStringAttributeValue(a, &len) : NULL;
+
+	return v ? pnstrdup(v, len) : pstrdup("");
+}
+
+/*
+ * The LLVM major and the fmgr probes of a stamp against the loaded LLVM and
+ * the library.  The file is read before it is trusted, so each constant must
+ * be what the library wrote: a 32-bit major, and an array of lengthof(layout)
+ * 64-bit probes.  Returns NULL, or an errdetail.
+ */
+static char *
+stamp_layout_check(LLVMModuleRef mod, const char *major_name,
+				   const char *layout_name, unsigned llvm_major)
+{
+	static const uint64 layout[] = PLLLVM_LAYOUT;
+	LLVMValueRef probes = bc_array(mod, layout_name, lengthof(layout),
+								   lengthof(layout));
+	uint64		built_by;
+	uint64		probe[lengthof(layout)];
+
+	if (!const_int(bc_init(mod, major_name), 32, &built_by) || probes == NULL)
+		return pstrdup("The file has no stamp.");
+	for (int i = 0; i < lengthof(layout); i++)
+	{
+		if (!const_int(LLVMGetAggregateElement(probes, i), 64, &probe[i]))
+			return pstrdup("The file has no stamp.");
+	}
+
+	if (built_by != llvm_major)
+		return psprintf("The file was built by LLVM %u, the server runs LLVM %u.",
+						(unsigned) built_by, llvm_major);
+	for (int i = 0; i < lengthof(layout); i++)
+	{
+		if (probe[i] != layout[i])
+			return psprintf("The file and the library disagree on the fmgr ABI (probe %d).",
+							i);
+	}
+	return NULL;
 }
 
 /*
@@ -697,36 +869,24 @@ types_constant(LLVMModuleRef mod, const char *name)
 static char *
 types_module_check(LLVMModuleRef mod, unsigned llvm_major)
 {
-	static const uint64 layout[] = PLLLVM_LAYOUT;
-	LLVMValueRef version;
-	LLVMValueRef built_by;
-	LLVMValueRef probes;
+	uint64		version;
+	char	   *detail;
+	LLVMValueRef tmpl;
 
-	version = types_constant(mod, "plllvm_types_version");
-	if (version == NULL || !LLVMIsAConstantInt(version))
+	if (!const_int(bc_init(mod, "plllvm_types_version"), 32, &version))
 		return pstrdup("The file is not a plllvm types file.");
 	/* a checksum, not worth showing */
-	if (LLVMConstIntGetZExtValue(version) != PLLLVM_TYPES_VERSION)
+	if (version != PLLLVM_TYPES_VERSION)
 		return pstrdup("The file was built from other plllvm sources than the library.");
 
-	built_by = types_constant(mod, "plllvm_types_llvm_major");
-	probes = types_constant(mod, "plllvm_types_layout");
-	if (built_by == NULL || !LLVMIsAConstantInt(built_by) ||
-		probes == NULL || LLVMGetAggregateElement(probes, lengthof(layout) - 1) == NULL)
+	if ((detail = stamp_layout_check(mod, "plllvm_types_llvm_major",
+									 "plllvm_types_layout", llvm_major)) != NULL)
+		return detail;
+	/* every compile gives its functions the attributes of this one */
+	tmpl = LLVMGetNamedFunction(mod, "plllvm_attr_template");
+	if (tmpl == NULL || LLVMIsDeclaration(tmpl))
 		return pstrdup("The file is not a plllvm types file.");
-
-	if (LLVMConstIntGetZExtValue(built_by) != llvm_major)
-		return psprintf("The file was built by LLVM %u, the server runs LLVM %u.",
-						(unsigned) LLVMConstIntGetZExtValue(built_by), llvm_major);
-
-	for (int i = 0; i < lengthof(layout); i++)
-	{
-		if (LLVMConstIntGetZExtValue(LLVMGetAggregateElement(probes, i)) != layout[i])
-			return psprintf("The file and the library disagree on the fmgr ABI (probe %d).",
-							i);
-	}
-
-	return NULL;
+	return backend_manifest(mod);
 }
 
 /*
@@ -927,6 +1087,8 @@ plllvm_jit_shutdown(int code, Datum arg)
 	LLVMConsumeError(LLVMOrcDisposeLLJIT(session.jit));
 	LLVMDisposeTargetMachine(session.tm);
 	LLVMDisposeMemoryBuffer(session.types_bc);
+	if (session.backend_bc != NULL)
+		LLVMDisposeMemoryBuffer(session.backend_bc);
 	plllvm_leave_fatal_on_oom();
 }
 
@@ -956,6 +1118,7 @@ build(const char *ir, bool codegen, Oid collation, const plllvm_path *path,
 	LLVMAttributeRef attrs[2];
 	instr_time	since;
 	bool		linked;
+	bool		backend = false;
 	List	   *irrefs = NIL;
 
 	plllvm_reset_after_error();
@@ -966,6 +1129,7 @@ build(const char *ir, bool codegen, Oid collation, const plllvm_path *path,
 
 	INSTR_TIME_SET_CURRENT(since);
 
+	result->be_calls_left = result->allocas_left = -1;
 	diag_error_clear();
 	ctx = LLVMContextCreate();
 	LLVMContextSetDiagnosticHandler(ctx, diag_handler, NULL);
@@ -985,6 +1149,8 @@ build(const char *ir, bool codegen, Oid collation, const plllvm_path *path,
 	linked = helpers_link(umod, hmod, result);
 	hmod = NULL;
 	if (!linked)
+		goto out;
+	if (codegen && !backend_link(ctx, umod, &backend, result))
 		goto out;
 	mod->link_ms = elapsed_ms(&since);
 
@@ -1011,7 +1177,7 @@ build(const char *ir, bool codegen, Oid collation, const plllvm_path *path,
 		goto out;
 	}
 
-	if (!ir_optimize(umod, mod->opt_level, optimized_ir, result))
+	if (!ir_optimize(umod, mod->opt_level, backend, optimized_ir, result))
 		goto out;
 	mod->optimize_ms = elapsed_ms(&since);
 
@@ -1034,6 +1200,8 @@ out:
 	mod->ir_instructions = result->ir_instructions;
 	mod->helpers_linked = result->helpers_linked;
 	mod->cfi_left = result->cfi_left;
+	mod->be_calls_left = result->be_calls_left;
+	mod->allocas_left = result->allocas_left;
 	mod->needs_frame = result->needs_frame;
 
 	return result->sqlerrcode == 0;
@@ -1042,7 +1210,8 @@ out:
 /*
  * Parse the session's plllvm_types.bc into ctx as the module to link the
  * user IR with: drop its constants, make the helpers linkonce_odr, and
- * return the target attributes of plllvm_attr_template.
+ * return the target attributes of plllvm_attr_template, which session setup
+ * checked to be defined in this same buffer.
  */
 static bool
 helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
@@ -1061,11 +1230,13 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
 		return false;
 	}
 
+	/* deleting a global that is used would leave a dangling use and crash */
 	for (gv = LLVMGetFirstGlobal(*hmod); gv; gv = next)
 	{
 		next = LLVMGetNextGlobal(gv);
 		if (!LLVMIsDeclaration(gv) &&
-			LLVMGetLinkage(gv) == LLVMExternalLinkage)
+			LLVMGetLinkage(gv) == LLVMExternalLinkage &&
+			LLVMGetFirstUse(gv) == NULL)
 			LLVMDeleteGlobal(gv);
 	}
 
@@ -1083,6 +1254,502 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
 											 "target-features", strlen("target-features"));
 
 	return true;
+}
+
+/*
+ * The server's own operator functions (plllvm.ops = backend).
+ *
+ * plllvm_types_backend.bc has the helpers call int4pl() and the like, and
+ * lists those functions in plllvm_types_backend_entries[].  Once per session,
+ * backend_load() reads plllvm_backend.bc, the bitcode of the server's int.c,
+ * int8.c and float.c, checks its stamp and curates it in memory into what a
+ * compile links: the bodies of the entries and what they need to be inlined.
+ * Each compile whose IR calls an entry links that module into the user
+ * module (backend_link()), where the entries are alwaysinline.  Without a
+ * module, the entries stay declarations and call the server's own functions.
+ *
+ * The state, with the reason when no module is linked, is kept for
+ * plllvm_session_info(); it is never an ERROR.
+ */
+
+/* the constants of the stamp, read by backend_load() */
+static const char *const backend_stamp[] = {
+	"plllvm_backend_pg_version", "plllvm_backend_llvm_major",
+	"plllvm_backend_layout", "plllvm_backend_source", NULL
+};
+
+static bool
+entry_name(const char *name)
+{
+	for (int i = 0; i < session.nentries; i++)
+	{
+		if (strcmp(name, session.entries[i]) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Read the entries and the target attributes of plllvm_attr_template from
+ * the types module.  A file of the copies has no entries.  Returns NULL, or an
+ * errdetail when the manifest is there and is not a list of functions.
+ */
+#define BACKEND_MAX_ENTRIES 1024
+#define BAD_MANIFEST "The file's list of operator functions is not a list of functions."
+
+static char *
+backend_manifest(LLVMModuleRef mod)
+{
+	LLVMValueRef global = LLVMGetNamedGlobal(mod, "plllvm_types_backend_entries");
+	LLVMValueRef list;
+	LLVMValueRef tmpl = LLVMGetNamedFunction(mod, "plllvm_attr_template");
+	MemoryContext oldcxt;
+	char	  **entries;
+	int			n;
+
+	if (global == NULL)
+		return NULL;
+	list = bc_array(mod, "plllvm_types_backend_entries", 1, BACKEND_MAX_ENTRIES);
+	if (list == NULL)
+		return pstrdup(BAD_MANIFEST);
+	n = (int) LLVMGetArrayLength2(LLVMTypeOf(list));
+
+	oldcxt = MemoryContextSwitchTo(plllvm_jit_cxt);
+	entries = palloc(n * sizeof(char *));
+	for (int i = 0; i < n; i++)
+	{
+		LLVMValueRef fn = LLVMGetAggregateElement(list, i);
+
+		if (fn == NULL || !LLVMIsAFunction(fn) || value_name(fn)[0] == '\0')
+		{
+			MemoryContextSwitchTo(oldcxt);
+			return pstrdup(BAD_MANIFEST);
+		}
+		entries[i] = pstrdup(value_name(fn));
+	}
+	session.entries = entries;
+	session.nentries = n;
+	session.attr_cpu = attr_value(tmpl, "target-cpu");
+	session.attr_features = attr_value(tmpl, "target-features");
+	MemoryContextSwitchTo(oldcxt);
+	return NULL;
+}
+
+/*
+ * Does fn have the target attributes of plllvm_attr_template?  The compile
+ * gives every function of the module those (symbols_internalize()), so an
+ * entry that needs more would be inlined into a function that lacks them.
+ * Both come from one compiler and its flags, so any difference is a refusal.
+ */
+static bool
+target_ok(LLVMValueRef fn)
+{
+	char	   *cpu = attr_value(fn, "target-cpu");
+	char	   *features = attr_value(fn, "target-features");
+	bool		ok = strcmp(cpu, session.attr_cpu) == 0 &&
+		strcmp(features, session.attr_features) == 0;
+
+	pfree(cpu);
+	pfree(features);
+	return ok;
+}
+
+/* turn a definition into a declaration, keeping its attributes */
+static void
+function_clear(LLVMValueRef fn)
+{
+	LLVMBasicBlockRef bb;
+	LLVMValueRef in;
+
+	for (bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
+	{
+		for (in = LLVMGetFirstInstruction(bb); in; in = LLVMGetNextInstruction(in))
+		{
+			if (LLVMGetTypeKind(LLVMTypeOf(in)) != LLVMVoidTypeKind)
+				LLVMReplaceAllUsesWith(in, LLVMGetUndef(LLVMTypeOf(in)));
+		}
+	}
+	for (bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
+	{
+		while ((in = LLVMGetLastInstruction(bb)) != NULL)
+			LLVMInstructionEraseFromParent(in);
+	}
+	while ((bb = LLVMGetFirstBasicBlock(fn)) != NULL)
+		LLVMDeleteBasicBlock(bb);
+}
+
+/*
+ * Make the full bitcode what a compile links, following core's rules for
+ * what may be imported (llvmjit_inline.cpp:593-647):
+ *
+ * - An entry becomes linkonce_odr and alwaysinline.  One that is noinline
+ *   (core does not import those) or whose target attributes the generated
+ *   code lacks is left a call of the server's function, and the file is still
+ *   used for the others.
+ * - So is any external function the kept ones call and that is not noinline,
+ *   in turn: the error reports of float.c, and the helpers of
+ *   plllvm_backend_bc.c.  Every other external function loses its body and is
+ *   a call of the server's own.
+ * - External globals become declarations, so that the server's own is used.
+ * - The helpers call the entries with a NULL context, which makes errsave_*()
+ *   ereport(ERROR) (utils/elog.h:256), so the calls of errsave_start() and
+ *   errsave_finish() go to helpers that say so, and the error blocks of
+ *   float8 + - * / and the casts end in pg_unreachable().
+ * - hotcoldsplit moves the error blocks out of line: thousands of inlined
+ *   operators compiled about three times slower with them in place in
+ *   a first measurement (scratch, a loaded host).
+ *
+ * A mutable or thread-local global that is left after dead code is removed
+ * belongs to a function that is imported, and is not copied: the file is
+ * refused.  Returns the number of entries, or -1 with *reason set.
+ */
+static int
+backend_curate(LLVMModuleRef mod, char **reason)
+{
+	LLVMPassBuilderOptionsRef options;
+	LLVMErrorRef error;
+	LLVMValueRef fn;
+	LLVMValueRef gv;
+	LLVMValueRef next;
+	unsigned	noinline = LLVMGetEnumAttributeKindForName("noinline", strlen("noinline"));
+	LLVMAttributeRef always;
+	const char *const redirect[][2] = {
+		{"errsave_start", "plllvm_backend_errsave_start"},
+		{"errsave_finish", "plllvm_backend_errsave_finish"}
+	};
+	List	   *keep = NIL;
+	int			nentries = 0;
+
+	always = LLVMCreateEnumAttribute(LLVMGetModuleContext(mod),
+									 LLVMGetEnumAttributeKindForName("alwaysinline",
+																	 strlen("alwaysinline")), 0);
+
+	/* the stamp is not part of what is linked */
+	for (const char *const *g = backend_stamp; *g; g++)
+	{
+		gv = LLVMGetNamedGlobal(mod, *g);
+		if (gv != NULL && LLVMGetFirstUse(gv) == NULL)
+			LLVMDeleteGlobal(gv);
+	}
+
+	for (int i = 0; i < lengthof(redirect); i++)
+	{
+		LLVMValueRef from = LLVMGetNamedFunction(mod, redirect[i][0]);
+		LLVMValueRef to = LLVMGetNamedFunction(mod, redirect[i][1]);
+
+		if (to == NULL || LLVMIsDeclaration(to))
+		{
+			*reason = psprintf("the file lacks %s", redirect[i][1]);
+			return -1;
+		}
+		if (from == NULL)
+			continue;
+		if (LLVMGlobalGetValueType(from) != LLVMGlobalGetValueType(to))
+		{
+			*reason = psprintf("the file's %s has another type than %s",
+							   redirect[i][1], redirect[i][0]);
+			return -1;
+		}
+		LLVMReplaceAllUsesWith(from, to);
+	}
+
+	/* the entries that can be inlined, and what they call, are kept */
+	for (fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn))
+	{
+		if (!LLVMIsDeclaration(fn) && LLVMGetLinkage(fn) == LLVMExternalLinkage &&
+			entry_name(value_name(fn)) && target_ok(fn) &&
+			LLVMGetEnumAttributeAtIndex(fn, LLVMAttributeFunctionIndex, noinline) == NULL)
+			keep = lappend(keep, fn);
+	}
+	for (int i = 0; i < list_length(keep); i++)
+	{
+		fn = list_nth(keep, i);
+		for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
+		{
+			for (LLVMValueRef in = LLVMGetFirstInstruction(bb); in; in = LLVMGetNextInstruction(in))
+			{
+				LLVMValueRef callee;
+
+				if (!LLVMIsACallInst(in))
+					continue;
+				callee = LLVMGetCalledValue(in);
+				if (LLVMIsAFunction(callee) && !LLVMIsDeclaration(callee) &&
+					LLVMGetLinkage(callee) == LLVMExternalLinkage &&
+					LLVMGetEnumAttributeAtIndex(callee, LLVMAttributeFunctionIndex, noinline) == NULL &&
+					!list_member_ptr(keep, callee))
+					keep = lappend(keep, callee);
+			}
+		}
+	}
+	for (fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn))
+	{
+		if (!LLVMIsDeclaration(fn) && LLVMGetLinkage(fn) == LLVMExternalLinkage &&
+			!list_member_ptr(keep, fn))
+			function_clear(fn);
+	}
+
+	for (gv = LLVMGetFirstGlobal(mod); gv; gv = next)
+	{
+		next = LLVMGetNextGlobal(gv);
+		if (!LLVMIsDeclaration(gv) && LLVMGetLinkage(gv) == LLVMExternalLinkage)
+			LLVMSetInitializer(gv, NULL);
+	}
+
+	options = LLVMCreatePassBuilderOptions();
+	error = LLVMRunPasses(mod, "hotcoldsplit,globaldce", session.tm, options);
+	LLVMDisposePassBuilderOptions(options);
+	if (error)
+	{
+		*reason = psprintf("could not curate the file: %s", llvm_error_message(error));
+		return -1;
+	}
+
+	for (gv = LLVMGetFirstGlobal(mod); gv; gv = LLVMGetNextGlobal(gv))
+	{
+		if (!LLVMIsDeclaration(gv) &&
+			(!LLVMIsGlobalConstant(gv) || LLVMIsThreadLocal(gv)))
+		{
+			*reason = psprintf("a function of the file needs the global %s", value_name(gv));
+			return -1;
+		}
+	}
+
+	for (fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn))
+	{
+		if (LLVMIsDeclaration(fn) || LLVMGetLinkage(fn) != LLVMExternalLinkage)
+			continue;
+		LLVMSetLinkage(fn, LLVMLinkOnceODRLinkage);
+		if (entry_name(value_name(fn)))
+		{
+			LLVMAddAttributeAtIndex(fn, LLVMAttributeFunctionIndex, always);
+			nentries++;
+		}
+	}
+	return nentries;
+}
+
+/*
+ * The names the curated module defines or declares, which a user body must
+ * not define: it would capture the error path of an inlined operator when
+ * the module is linked into its own (build()).  Private and internal names
+ * are renamed by the linker and cannot be captured.
+ */
+static void
+backend_reserve(LLVMModuleRef mod)
+{
+	MemoryContext oldcxt = MemoryContextSwitchTo(plllvm_jit_cxt);
+
+	for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn; fn = LLVMGetNextFunction(fn))
+	{
+		if (LLVMGetLinkage(fn) != LLVMInternalLinkage &&
+			LLVMGetLinkage(fn) != LLVMPrivateLinkage &&
+			strncmp(value_name(fn), "llvm.", 5) != 0)
+			session.reserved = lappend(session.reserved, pstrdup(value_name(fn)));
+	}
+	for (LLVMValueRef gv = LLVMGetFirstGlobal(mod); gv; gv = LLVMGetNextGlobal(gv))
+	{
+		if (LLVMGetLinkage(gv) != LLVMInternalLinkage &&
+			LLVMGetLinkage(gv) != LLVMPrivateLinkage &&
+			strncmp(value_name(gv), "llvm.", 5) != 0)
+			session.reserved = lappend(session.reserved, pstrdup(value_name(gv)));
+	}
+	MemoryContextSwitchTo(oldcxt);
+}
+
+static bool
+backend_reserved(const char *name)
+{
+	foreach_ptr(char, reserved, session.reserved)
+	{
+		if (strcmp(name, reserved) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Read, check and curate the bitcode of the server's functions for the
+ * entries of the session's types file.  Sets session.backend_state, and
+ * session.backend_bc when there is something to link.  Runs inside the
+ * section of plllvm_jit_session_ensure(), and raises nothing.
+ *
+ * The file is not trusted before its stamp is checked: every constant of it
+ * is verified to be of the type it is read as.
+ */
+static void
+backend_load(unsigned llvm_major)
+{
+	char		path[MAXPGPATH];
+	struct stat st;
+	bool		explicit = plllvm_backend_bc_path != NULL && plllvm_backend_bc_path[0] != '\0';
+	LLVMMemoryBufferRef copy;
+	LLVMContextRef ctx;
+	LLVMModuleRef mod;
+	char	   *why = NULL;
+	char	   *state = NULL;
+	char	   *id = NULL;
+	int			n = -1;
+	int			read_result;
+
+	if (plllvm_ops != PLLLVM_OPS_BACKEND)
+		state = pstrdup("none: plllvm.ops is not backend");
+	else if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
+		state = pstrdup("none: plllvm.backend_bc_path is none");
+	else
+		bc_locate(path, plllvm_backend_bc_path, "plllvm/plllvm_backend.bc");
+
+	if (state == NULL && stat(path, &st) != 0)
+		state = explicit ? psprintf("refused: could not read the file, %s", strerror(errno)) :
+			pstrdup("none: no plllvm_backend.bc is installed");
+	/* LLVM would read a FIFO or a device forever */
+	else if (state == NULL && !S_ISREG(st.st_mode))
+		state = pstrdup("refused: the file is not a regular file");
+
+	if (state == NULL)
+	{
+		read_result = bc_read(path, "plllvm_backend.bc", &copy, &ctx, &mod, &why);
+		if (read_result == 1)
+			state = psprintf("refused: could not read the file, %s", why);
+		else if (read_result == 2)
+			state = psprintf("refused: could not parse the file, %s", why ? why : "unknown error");
+		else
+		{
+			uint64		version;
+
+			id = bc_string(mod, "plllvm_backend_source");
+			if (!const_int(bc_init(mod, "plllvm_backend_pg_version"), 32,
+						   &version) || id == NULL)
+				why = pstrdup("The file has no stamp.");
+			else
+			{
+				if (version != strtoul(GetConfigOption("server_version_num", false, false), NULL, 10))
+					why = psprintf("built for another server version, %u",
+								   (unsigned) version);
+				else if ((why = stamp_layout_check(mod, "plllvm_backend_llvm_major",
+												   "plllvm_backend_layout", llvm_major)) == NULL &&
+						 (strcmp(LLVMGetTarget(mod), session.triple) != 0 ||
+						  strcmp(LLVMGetDataLayoutStr(mod), session.layout) != 0))
+					why = pstrdup("built for another target");
+			}
+			if (why == NULL)
+				n = backend_curate(mod, &why);
+			for (LLVMValueRef fn = LLVMGetFirstFunction(mod); fn && why == NULL;
+				 fn = LLVMGetNextFunction(fn))
+			{
+				/* a call that no server symbol answers fails every compile */
+				if (LLVMIsDeclaration(fn) && LLVMGetFirstUse(fn) != NULL &&
+					LLVMGetIntrinsicID(fn) == 0 && !host_symbol_exists(value_name(fn)))
+					why = psprintf("the server has no function %s", value_name(fn));
+			}
+			if (why == NULL)
+			{
+				char	   *msg;
+
+				if (LLVMVerifyModule(mod, LLVMReturnStatusAction, &msg))
+					why = psprintf("the curated module is invalid, %s", first_line(msg));
+				LLVMDisposeMessage(msg);
+			}
+			if (why == NULL)
+			{
+				/* a buffer of LLVM's own, not a mapping of the file */
+				session.backend_bc = LLVMWriteBitcodeToMemoryBuffer(mod);
+				backend_reserve(mod);
+				state = psprintf("plllvm: %d/%d operators, PG %s, LLVM %u, source %s", n,
+								 session.nentries,
+								 GetConfigOption("server_version_num", false, false),
+								 llvm_major, id);
+			}
+			else
+				state = psprintf("refused: %s", why);
+			LLVMDisposeModule(mod);
+		}
+		if (read_result != 1)
+		{
+			LLVMDisposeMemoryBuffer(copy);
+			diag_error_clear();
+			LLVMContextDispose(ctx);
+		}
+	}
+
+	session.backend_state = MemoryContextStrdup(plllvm_jit_cxt, state);
+}
+
+/*
+ * Link the curated module into umod if umod calls an entry.  The linker takes
+ * the module, also on failure; a failure is a bug of ours (the module was
+ * written by this session), so it declines the compile.
+ */
+static bool
+backend_link(LLVMContextRef ctx, LLVMModuleRef umod, bool *linked,
+			 plllvm_jit_result *result)
+{
+	LLVMModuleRef bmod;
+	bool		used = false;
+
+	*linked = false;
+	if (session.backend_bc == NULL)
+		return true;
+
+	for (int i = 0; i < session.nentries && !used; i++)
+		used = LLVMGetNamedFunction(umod, session.entries[i]) != NULL;
+	if (!used)
+		return true;
+
+	if (LLVMParseBitcodeInContext2(ctx, session.backend_bc, &bmod))
+	{
+		build_error(result, ERRCODE_INTERNAL_ERROR,
+					pstrdup("could not parse the curated backend bitcode"),
+					diag_error_take());
+		return false;
+	}
+	if (LLVMLinkModules2(umod, bmod))
+	{
+		build_error(result, ERRCODE_INTERNAL_ERROR,
+					psprintf("could not link the curated backend bitcode: %s",
+							 diag_error ? diag_error : "unknown error"),
+					NULL);
+		return false;
+	}
+	*linked = true;
+	return true;
+}
+
+/*
+ * What is left of the entries after optimization: their calls (not their
+ * uses: the helper's error message names the function), and local slots.
+ * -1 for both when the session's operators are the copies.
+ */
+static void
+backend_left(LLVMModuleRef umod, plllvm_jit_result *result)
+{
+	int			calls = 0;
+	int			allocas = 0;
+
+	result->be_calls_left = result->allocas_left = -1;
+	if (session.nentries == 0)
+		return;
+
+	for (int i = 0; i < session.nentries; i++)
+	{
+		LLVMValueRef fn = LLVMGetNamedFunction(umod, session.entries[i]);
+
+		for (LLVMUseRef use = fn ? LLVMGetFirstUse(fn) : NULL; use; use = LLVMGetNextUse(use))
+		{
+			if (LLVMIsACallInst(LLVMGetUser(use)) &&
+				LLVMGetCalledValue(LLVMGetUser(use)) == fn)
+				calls++;
+		}
+	}
+	for (LLVMValueRef fn = LLVMGetFirstFunction(umod); fn; fn = LLVMGetNextFunction(fn))
+	{
+		for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb))
+		{
+			for (LLVMValueRef in = LLVMGetFirstInstruction(bb); in; in = LLVMGetNextInstruction(in))
+				allocas += LLVMIsAAllocaInst(in) != NULL;
+		}
+	}
+	result->be_calls_left = calls;
+	result->allocas_left = allocas;
 }
 
 /*
@@ -1283,18 +1950,27 @@ symbols_check(LLVMModuleRef umod, plllvm_jit_result *result)
 }
 
 static bool
-ir_optimize(LLVMModuleRef umod, int opt_level, char **optimized_ir,
-			plllvm_jit_result *result)
+ir_optimize(LLVMModuleRef umod, int opt_level, bool backend,
+			char **optimized_ir, plllvm_jit_result *result)
 {
 	LLVMPassBuilderOptionsRef options = LLVMCreatePassBuilderOptions();
 	LLVMErrorRef error;
-	char		passes[64];
+	const char *passes;
 
-	/* at O0 only always-inline helpers are inlined, so keep the rest */
-	if (opt_level == 0)
-		strlcpy(passes, "default<O0>,mem2reg,globaldce", sizeof(passes));
+	/*
+	 * At O0 only always-inline helpers are inlined, so keep the rest.  The
+	 * bodies of the server's functions come in below the helpers and need
+	 * their own round of inlining, and then of what the call convention left
+	 * (the fcinfo, the NULL check of the result) for a body without calls.
+	 * instcombine would abort on a fixpoint it does not reach.
+	 */
+	if (opt_level == 0 && backend)
+		passes = "default<O0>,always-inline,sroa,mem2reg,"
+			"instcombine<no-verify-fixpoint>,simplifycfg,sroa,globaldce";
+	else if (opt_level == 0)
+		passes = "default<O0>,mem2reg,globaldce";
 	else
-		snprintf(passes, sizeof(passes), "default<O%d>,globaldce", opt_level);
+		passes = psprintf("default<O%d>,globaldce", opt_level);
 
 	error = LLVMRunPasses(umod, passes, session.tm, options);
 	LLVMDisposePassBuilderOptions(options);
@@ -1307,6 +1983,7 @@ ir_optimize(LLVMModuleRef umod, int opt_level, char **optimized_ir,
 		return false;
 	}
 	result->cfi_left = count_uses(umod, "plllvm_cfi");
+	backend_left(umod, result);
 	if (plllvm_dump_ir)
 		*optimized_ir = llvm_message(LLVMPrintModuleToString(umod));
 
@@ -1527,11 +2204,20 @@ global_check(LLVMValueRef gv, LLVMModuleRef hmod, int nargs, List **irrefs,
 	{
 		if (strncmp(name, "llvm.", 5) == 0)
 			return llvm_global_check(gv, name, result);
-		if (host != NULL || strncmp(name, "plllvm_", 7) == 0)
+		/* the linker renames it, so it captures no call of the bitcode's */
+		if ((LLVMGetLinkage(gv) == LLVMInternalLinkage ||
+			 LLVMGetLinkage(gv) == LLVMPrivateLinkage) &&
+			strncmp(name, "plllvm_", 7) != 0 &&
+			(entry_name(name) || backend_reserved(name)))
+			return true;
+		if (host != NULL || strncmp(name, "plllvm_", 7) == 0 ||
+			backend_reserved(name))
 		{
 			build_error(result, ERRCODE_INVALID_FUNCTION_DEFINITION,
 						psprintf("the IR must not define \"%s\"", name),
-						pstrdup("Names starting with \"plllvm_\" and the names of the host API are reserved."));
+						pstrdup(backend_reserved(name) ?
+								"Names starting with \"plllvm_\", the names of the host API and those of the server's bitcode (plllvm.ops = backend) are reserved." :
+								"Names starting with \"plllvm_\" and the names of the host API are reserved."));
 			return false;
 		}
 	}

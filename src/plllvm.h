@@ -77,9 +77,15 @@ typedef struct plllvm_function
 	struct plllvm_jit_module *mod;	/* code record; NULL once released */
 } plllvm_function;
 
+/* values of plllvm.ops */
+#define PLLLVM_OPS_COPIES	0
+#define PLLLVM_OPS_BACKEND	1
+
 /* GUCs (plllvm.c) */
 extern bool plllvm_regress_test_mode;
 extern char *plllvm_types_bc_path;
+extern int	plllvm_ops;
+extern char *plllvm_backend_bc_path;
 extern int	plllvm_opt_level;
 extern bool plllvm_dump_ir;
 extern int	plllvm_max_resident_compiles;

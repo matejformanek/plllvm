@@ -5,3 +5,6 @@ PG_COMMIT=9510a826e4a
 PG_CATVERSION=202609152
 LLVM_MAJOR=22
 LLVM_BREW=llvm@22
+# sha256 of int.c, int8.c and float.c of src/backend/utils/adt, cat'ed in that
+# order: plllvm_backend.bc is built only from sources that have it
+PG_BACKEND_SHA256=2eee4315a1c05691e184fb079bff6cf0ad65da77821312e03a19e2a7a937f016

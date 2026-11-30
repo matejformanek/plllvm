@@ -153,7 +153,8 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `plpgsql_param_eval_var()` does, through `econtext`, the paramLI's
   `paramFetchArg` (the estate) and `datums[paramid - 1]`, with offsets of
   this library's compile of `plpgsql.h`. Operators are the
-  `plllvm_ops.h` helpers of `plllvm_types.bc`; the result is boxed as a
+  helpers of `plllvm_types.bc` (`plllvm_ops.h`, or with
+  `plllvm.ops = backend` the server's own functions, below); the result is boxed as a
   Datum (an `int4` sign extended), 0 when NULL. `AND`, `OR`, `CASE` and
   `COALESCE` branch to a block that joins the results with phis, so an
   argument the interpreter skips is not evaluated; a `select` would
@@ -721,3 +722,55 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   Compiled frames use less stack than PL/pgSQL's: a
   recursion deep enough for `stack depth limit exceeded` in PL/pgSQL may
   return a value, and a deeper one still raises.
+
+## The server's operators (`plllvm.ops = backend`)
+
+* `plllvm_types_backend.bc` is `plllvm_types.c` built with
+  `-DPLLLVM_OPS_BACKEND`: each of the 38 operator helpers calls the server's
+  function (`int4pl`, `float8mul`, ...) through a local `fcinfo`, as
+  `DirectFunctionCall2Coll()` does, and `plllvm_types_backend_entries[]` lists
+  those functions once. The emitter and the helper names do not change.
+* `plllvm_backend.bc` is `int.c`, `int8.c` and `float.c` of the server's
+  source, compiled by the Makefile with the flags of the server's bitcode and
+  linked with `plllvm_backend_bc.c`, which holds the stamp (server version,
+  LLVM major, the fmgr layout, the source) and two helpers for the error
+  blocks (below). The Makefile refuses a source that is not the installed
+  version and catalog version, and the three files must be those `PG_PIN` pins by sha256.
+* A session reads and checks the file once, when it first uses LLVM
+  (`backend_load()`, in `init_ms`), and curates it in memory: an entry becomes
+  `linkonce_odr` and `alwaysinline`; every other external function loses its
+  body, so it stays a call of the server's own, unless it is called, directly
+  or not, from an entry and is not `noinline` (the error reports of
+  `float.c` and the helpers); an entry that is `noinline` or has other target
+  attributes is left a call and the file is still used (`N/38`); external globals become declarations; the calls of
+  `errsave_start()` and `errsave_finish()` go to the helpers, which for a
+  `NULL` context (always) are `ereport(ERROR)` as `utils/elog.h` says, so that the
+  error blocks of `float8 + - * /` and the casts end in `pg_unreachable()`;
+  `hotcoldsplit` moves those blocks out of line. Anything but constants left
+  over is a reason to refuse the file. The result is kept as bitcode.
+* The calls of the entries have a NULL context, so the helpers of
+  `plllvm_backend_bc.c` do not look at it. `tools/pl-drift.txt` also guards
+  `pl_exec.c` and `spi.c`, which `plllvm_pj` copies, and stays whatever the
+  operators are.
+* A compile whose IR calls an entry links that module into the user module,
+  after the helpers; LLVM inlines the entries and SROA removes the `fcinfo`.
+  At opt level 0 the pipeline adds `always-inline`, `sroa`, `instcombine` and
+  `simplifycfg` for the same. `plllvm_code_cache()` counts, after
+  optimization, the calls of entries and the local slots left
+  (`be_calls_left`, `allocas_left`): both are 0 when it worked.
+* The names the curated module defines or declares are reserved for user
+  bodies (`global_check()`), as those of the helpers module are: a body that
+  defined `errfinish` would capture the error path of an inlined operator.
+* Both bitcode files are data until checked: the module is verified after it
+  is read, and every constant is read through one set of checked accessors
+  (`const_int()`, `bc_array()`, `bc_string()`). A constant of another type is a
+  refusal of the backend file, or an ERROR for the types file, not a crash.
+  After the stamp, the function bodies are trusted as the file's code.
+* Compile time of the backend mode is in `init_ms` of `plllvm_session_info()`
+  (once per session; it includes reading, checking and curating the file; there
+  is no column of its own) and in `link_ms` of `plllvm_code_cache()` (per
+  module; it includes linking the curated module), next to `optimize_ms` and
+  `emit_ms`. Benchmarks of backend mode report `init_ms` and `link_ms`.
+* No file, a stale, truncated or foreign one, or `none`: the same helpers call
+  the server's functions, and the state, with the reason, is in
+  `plllvm_session_info().backend_bc` and one `LOG` line per backend.

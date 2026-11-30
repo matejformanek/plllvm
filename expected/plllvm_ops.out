@@ -118,6 +118,8 @@ INSERT INTO op_cases (helper, a, b) VALUES
   ('int8_abs', '-5', NULL),
   ('int8_abs', '-9223372036854775808', NULL),
   ('int4_from_float8', '-2.5', NULL),
+  ('int4_from_float8', '1.5', NULL),
+  ('int8_from_float8', '2.5', NULL),
   ('int4_from_float8', '2147483647.5', NULL),
   ('int8_from_float8', '-0.5', NULL),
   ('int8_from_float8', '9223372036854775807', NULL),
@@ -229,6 +231,8 @@ SELECT helper, a, b, op_eval(sql) AS result FROM op_calls ORDER BY n;
  int8_abs         | -5                   |                     | 5
  int8_abs         | -9223372036854775808 |                     | 22003: bigint out of range
  int4_from_float8 | -2.5                 |                     | -2
+ int4_from_float8 | 1.5                  |                     | 2
+ int8_from_float8 | 2.5                  |                     | 2
  int4_from_float8 | 2147483647.5         |                     | 22003: integer out of range
  int8_from_float8 | -0.5                 |                     | 0
  int8_from_float8 | 9223372036854775807  |                     | 22003: bigint out of range
@@ -245,7 +249,7 @@ SELECT helper, a, b, op_eval(sql) AS result FROM op_calls ORDER BY n;
  float8_gt        | NaN                  | Infinity            | true
  float8_ge        | 1                    | 2                   | false
  float8_ge        | 1                    | NaN                 | false
-(87 rows)
+(89 rows)
 
 -- op.<helper>, a PL/LLVM function that calls plllvm_<helper>; the
 -- arguments are read as Datums and converted with the cast of their type
@@ -379,6 +383,8 @@ SELECT helper, a, b, op_eval(sql) = op_eval(ll) AS ok FROM op_calls ORDER BY n;
  int8_abs         | -5                   |                     | t
  int8_abs         | -9223372036854775808 |                     | t
  int4_from_float8 | -2.5                 |                     | t
+ int4_from_float8 | 1.5                  |                     | t
+ int8_from_float8 | 2.5                  |                     | t
  int4_from_float8 | 2147483647.5         |                     | t
  int8_from_float8 | -0.5                 |                     | t
  int8_from_float8 | 9223372036854775807  |                     | t
@@ -395,7 +401,7 @@ SELECT helper, a, b, op_eval(sql) = op_eval(ll) AS ok FROM op_calls ORDER BY n;
  float8_gt        | NaN                  | Infinity            | t
  float8_ge        | 1                    | 2                   | t
  float8_ge        | 1                    | NaN                 | t
-(87 rows)
+(89 rows)
 
 SET client_min_messages = warning;
 DROP SCHEMA op CASCADE;
