@@ -116,6 +116,7 @@ typedef struct PjScopeWalk
 	List	   *frames;			/* PjFrame, innermost first */
 	int			cur_pos;		/* position of the statement or variable */
 	Bitmapset  *case_vars;		/* the variables of the simple CASEs so far */
+	List	   *guards;			/* of the arm being walked, see PjExpr */
 } PjScopeWalk;
 
 typedef struct PjEmit
@@ -134,6 +135,10 @@ typedef struct PjEmit
 	bool		reset_held;		/* a reset was left for the store */
 	int			nboxed;			/* boxed evaluations emitted so far */
 	int			next_expr;
+	int8	   *folds;			/* by expression: its condition's value under
+								 * the event, or -1 */
+	bool	   *dead;			/* by expression: in an arm that the event
+								 * excludes */
 	int			cur;			/* position stored in this block, or -1 */
 	List	   *frames;
 } PjEmit;
@@ -231,6 +236,7 @@ static void emit_deopt(PjEmit *em, int index);
 static void emit_case(PjEmit *em, PLpgSQL_stmt_case *stmt);
 static void case_discard(PjEmit *em, PLpgSQL_var *var);
 static void emit_if(PjEmit *em, PLpgSQL_stmt_if *stmt);
+static void skip_dead(PjEmit *em);
 static void emit_loop(PjEmit *em, PLpgSQL_stmt *stmt);
 static void emit_fori(PjEmit *em, PLpgSQL_stmt_fori *stmt);
 static void emit_fors(PjEmit *em, PLpgSQL_stmt_fors *stmt);
@@ -239,7 +245,6 @@ static void fors_close_crossed(PjEmit *em, PjFrame *target);
 static void emit_exit(PjEmit *em, PLpgSQL_stmt_exit *stmt);
 static void emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt);
 static void return_row(PjEmit *em, const char **datum);
-static void return_trigger(PjEmit *em, const char **datum, const char *isnull);
 static void return_trigger(PjEmit *em, const char **datum, const char *isnull);
 static void return_tuple(PjEmit *em, const char **datum, const char *isnull,
 						 Oid type);
@@ -299,7 +304,7 @@ row_targets_reason(PjScopeWalk *w, PLpgSQL_function *func, PLpgSQL_row *row)
 void
 plllvm_pj_scope(PLpgSQL_function *func, PjScope *scope)
 {
-	PjScopeWalk w = {func, scope, NIL};
+	PjScopeWalk w = {func, scope, NIL, 0, NULL, NIL};
 
 	memset(scope, 0, sizeof(PjScope));
 
@@ -386,20 +391,33 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 		case PLPGSQL_STMT_IF:
 			{
 				PLpgSQL_stmt_if *ifs = (PLpgSQL_stmt_if *) stmt;
+				List	   *outer = w->guards;
+				List	   *prior = outer;	/* and no condition so far is true */
+				int			idx;
 
+				idx = list_length(w->scope->exprs);
 				scope_expr(w, ifs->cond, ifs->cond, BOOLOID, -1);
+				w->guards = lappend_int(list_copy(prior), idx * 2 + 1);
 				reason = walk_stmts(w, ifs->then_body);
 				if (reason != NULL)
 					return reason;
+				prior = lappend_int(list_copy(prior), idx * 2);
 				foreach_ptr(PLpgSQL_if_elsif, elif, ifs->elsif_list)
 				{
 					w->cur_pos = stmt->stmtid;
+					w->guards = prior;
+					idx = list_length(w->scope->exprs);
 					scope_expr(w, elif->cond, elif->cond, BOOLOID, -1);
+					w->guards = lappend_int(list_copy(prior), idx * 2 + 1);
 					reason = walk_stmts(w, elif->stmts);
 					if (reason != NULL)
 						return reason;
+					prior = lappend_int(list_copy(prior), idx * 2);
 				}
-				return walk_stmts(w, ifs->else_body);
+				w->guards = prior;
+				reason = walk_stmts(w, ifs->else_body);
+				w->guards = outer;
+				return reason;
 			}
 
 		case PLPGSQL_STMT_LOOP:
@@ -569,16 +587,32 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 					((PjExpr *) llast(w->scope->exprs))->case_var = cs->t_varno;
 					w->case_vars = bms_add_member(w->case_vars, cs->t_varno);
 				}
-				foreach_ptr(PLpgSQL_case_when, cwt, cs->case_when_list)
 				{
-					w->cur_pos = stmt->stmtid;
-					scope_expr(w, cwt->expr, cwt->expr, BOOLOID, -1);
-					((PjExpr *) llast(w->scope->exprs))->case_sel = sel;
-					reason = walk_stmts(w, cwt->stmts);
-					if (reason != NULL)
-						return reason;
+					/* a searched CASE has arms as an IF has */
+					List	   *outer = w->guards;
+					List	   *prior = outer;
+
+					foreach_ptr(PLpgSQL_case_when, cwt, cs->case_when_list)
+					{
+						int			idx = list_length(w->scope->exprs);
+
+						w->cur_pos = stmt->stmtid;
+						w->guards = prior;
+						scope_expr(w, cwt->expr, cwt->expr, BOOLOID, -1);
+						((PjExpr *) llast(w->scope->exprs))->case_sel = sel;
+						if (sel < 0)
+							w->guards = lappend_int(list_copy(prior), idx * 2 + 1);
+						reason = walk_stmts(w, cwt->stmts);
+						if (reason != NULL)
+							return reason;
+						if (sel < 0)
+							prior = lappend_int(list_copy(prior), idx * 2);
+					}
+					w->guards = prior;
+					reason = walk_stmts(w, cs->else_stmts);
+					w->guards = outer;
+					return reason;
 				}
-				return walk_stmts(w, cs->else_stmts);
 			}
 
 		case PLPGSQL_STMT_PERFORM:
@@ -745,6 +779,7 @@ scope_expr(PjScopeWalk *w, const void *owner, PLpgSQL_expr *expr,
 	pe->pos = w->cur_pos;
 	pe->case_var = -1;
 	pe->case_sel = -1;
+	pe->guards = w->guards;
 	w->scope->exprs = lappend(w->scope->exprs, pe);
 }
 
@@ -882,17 +917,124 @@ plllvm_pj_per_argtypes(PLpgSQL_function *func)
 }
 
 /*
+ * A condition that an event decides: it has TG_OP, TG_WHEN and TG_LEVEL, and
+ * constants, in comparisons of text and the logic of them, which cannot raise
+ */
+static bool
+fold_unfit(Node *node, const PjFold *fold)
+{
+	Oid			funcid = InvalidOid;
+
+	if (node == NULL)
+		return false;
+
+	switch (nodeTag(node))
+	{
+		case T_Const:
+		case T_BoolExpr:
+		case T_RelabelType:
+		case T_ArrayExpr:
+			break;
+		case T_Param:
+			{
+				Param	   *p = (Param *) node;
+
+				if (p->paramkind != PARAM_EXTERN)
+					return true;
+				for (int k = 0; k < 3; k++)
+					if (p->paramid - 1 == fold->dno[k])
+						return false;
+				return true;
+			}
+		case T_OpExpr:
+			funcid = ((OpExpr *) node)->opfuncid;
+			if (!OidIsValid(funcid))
+				funcid = get_opcode(((OpExpr *) node)->opno);
+			if (funcid != F_TEXTEQ && funcid != F_TEXTNE)
+				return true;
+			break;
+		case T_ScalarArrayOpExpr:
+			funcid = ((ScalarArrayOpExpr *) node)->opfuncid;
+			if (!OidIsValid(funcid))
+				funcid = get_opcode(((ScalarArrayOpExpr *) node)->opno);
+			if (funcid != F_TEXTEQ && funcid != F_TEXTNE)
+				return true;
+			break;
+		default:
+			return true;
+	}
+	return expression_tree_walker(node, fold_unfit, (void *) fold);
+}
+
+static Node *
+fold_bind(Node *node, const PjFold *fold)
+{
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Param))
+	{
+		Param	   *p = (Param *) node;
+
+		for (int k = 0; k < 3; k++)
+			if (p->paramid - 1 == fold->dno[k])
+				return (Node *) makeConst(p->paramtype, p->paramtypmod,
+										  p->paramcollid, -1, fold->val[k],
+										  false, false);
+	}
+	return expression_tree_mutator(node, fold_bind, (void *) fold);
+}
+
+/*
+ * The value of a condition under an event, 1 or 0 (NULL is false, as IF
+ * takes it), or -1 where it is not decided by the event
+ */
+static int8
+fold_cond(Expr *tree, const PjFold *fold)
+{
+	Node	   *result;
+
+	if (tree == NULL || exprType((Node *) tree) != BOOLOID ||
+		fold_unfit((Node *) tree, fold))
+		return -1;
+	result = eval_const_expressions(NULL, fold_bind((Node *) tree, fold));
+	if (!IsA(result, Const))
+		return -1;
+	return !((Const *) result)->constisnull &&
+		DatumGetBool(((Const *) result)->constvalue);
+}
+
+/* is the expression in an arm that a condition of the event excludes */
+static bool
+expr_dead(const PjExpr *pe, const int8 *folds)
+{
+	foreach_int(g, pe->guards)
+	{
+		if (folds[g / 2] >= 0 && folds[g / 2] != (g & 1))
+			return true;
+	}
+	return false;
+}
+
+/*
  * An expression whose cached plan is stale counts as not planned: no tree is
  * read, and the interpreter replans it at its next evaluation.  The variable
- * of a RETURN has no plan to wait for.
+ * of a RETURN has no plan to wait for.  In a trigger function an expression
+ * in an arm that the event excludes (fold) is not counted as one.
  */
 void
-plllvm_pj_classify(PjScope *scope)
+plllvm_pj_classify(PjScope *scope, const PjFold *fold)
 {
+	int8	   *folds = palloc(sizeof(int8) * Max(list_length(scope->exprs), 1));
+
 	scope->nstale = 0;
 	foreach_ptr(PjExpr, pe, scope->exprs)
 	{
 		PLpgSQL_expr *expr = pe->expr;
+		bool		dead = false;
+
+		folds[foreach_current_index(pe)] = -1;
+		if (fold != NULL)
+			dead = expr_dead(pe, folds);
 
 		if (expr == NULL)
 		{
@@ -926,7 +1068,8 @@ plllvm_pj_classify(PjScope *scope)
 					   linitial(SPI_plan_get_plan_sources(expr->plan)))->is_valid)
 			{
 				pe->h1 = PJ_H1_UNPLANNED;
-				scope->nstale++;
+				if (!dead)
+					scope->nstale++;
 			}
 			else
 				pe->h1 = PJ_H1_SQL;
@@ -950,6 +1093,9 @@ plllvm_pj_classify(PjScope *scope)
 			((PjExpr *) list_nth(scope->exprs, pe->case_sel))->h1 != PJ_H1_READY)
 			pe->h1 = PJ_H1_UNPLANNED;
 
+		if (fold != NULL && pe->h1 == PJ_H1_READY)
+			folds[foreach_current_index(pe)] = fold_cond(expr->expr_simple_expr, fold);
+
 		switch (pe->h1)
 		{
 			case PJ_H1_READY:
@@ -957,7 +1103,8 @@ plllvm_pj_classify(PjScope *scope)
 				scope->nready++;
 				break;
 			case PJ_H1_UNPLANNED:
-				scope->nunplanned++;
+				if (!dead)
+					scope->nunplanned++;
 				break;
 			case PJ_H1_NOT_SIMPLE:
 				scope->nnotsimple++;
@@ -1072,6 +1219,9 @@ plllvm_pj_harvest(PLpgSQL_function *func, const PjScope *scope, PjHarvest *h)
 
 		*copy = *pe;
 		copy->build_pos = build_pos[nexpr++];
+		oldcxt = MemoryContextSwitchTo(h->cxt);
+		copy->guards = list_copy(pe->guards);
+		MemoryContextSwitchTo(oldcxt);
 		if (pe->h1 == PJ_H1_READY)
 		{
 			oldcxt = MemoryContextSwitchTo(h->cxt);
@@ -2243,7 +2393,8 @@ cast_bind(Node *node, void *context)
  * failure raises an ERROR.
  */
 PjEmitResult
-plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v)
+plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v,
+			   const PjFold *fold)
 {
 	MemoryContext cxt;
 	MemoryContext oldcxt;
@@ -2257,10 +2408,33 @@ plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v)
 	bool		has_calls = false;
 	bool		has_elem = false;
 	bool		has_sql = false;
+	int			nexprs;
+	int			live_unplanned = 0;
 
 	em.all_boxed = v->codegen == PLLLVM_PJ_BOXED;
+	nexprs = list_length(h->exprs);
+	em.folds = palloc(sizeof(int8) * Max(nexprs, 1));
+	em.dead = palloc0(sizeof(bool) * Max(nexprs, 1));
+	memset(em.folds, -1, sizeof(int8) * Max(nexprs, 1));
 	foreach_ptr(PjExpr, pe, h->exprs)
 	{
+		int			i = foreach_current_index(pe);
+
+		if (fold == NULL)
+		{
+			live_unplanned += pe->h1 == PJ_H1_UNPLANNED;
+		}
+		else
+		{
+			em.dead[i] = expr_dead(pe, em.folds);
+			if (pe->h1 == PJ_H1_READY)
+				em.folds[i] = fold_cond(pe->tree, fold);
+			live_unplanned += pe->h1 == PJ_H1_UNPLANNED && !em.dead[i];
+		}
+
+		/* what an arm that does not run does is nothing the code does */
+		if (em.dead[i])
+			continue;
 		if (pe->h1 == PJ_H1_SQL)
 			has_sql = true;
 		if (pe->h1 != PJ_H1_READY)
@@ -2282,7 +2456,7 @@ plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v)
 	 * statement runs the executor, and whatever it calls.
 	 */
 	if ((has_boxed || has_calls || has_sql || h->has_notice) &&
-		h->nunplanned > 0)
+		live_unplanned > 0)
 		return PJ_EMIT_WAITING;
 
 	plllvm_jit_session_ensure();
@@ -2714,6 +2888,7 @@ emit_case(PjEmit *em, PLpgSQL_stmt_case *stmt)
 	const char *done = plllvm_ir_label(em->ir);
 	PLpgSQL_var *var = NULL;
 	int			boxed0 = em->nboxed;
+	bool		certain = false;
 
 	if (stmt->t_expr != NULL)
 	{
@@ -2732,11 +2907,37 @@ emit_case(PjEmit *em, PLpgSQL_stmt_case *stmt)
 
 	foreach_ptr(PLpgSQL_case_when, cwt, stmt->case_when_list)
 	{
-		const char *taken = expr_taken(em, cwt->expr);
+		const char *taken;
 		const char *then = plllvm_ir_label(em->ir);
 		const char *next = plllvm_ir_label(em->ir);
 		bool		pending = em->poll_pending;
+		int8		fold = -1;
 
+		/* only a searched CASE has arms the event can decide */
+		if (stmt->t_expr == NULL)
+		{
+			skip_dead(em);
+			fold = em->folds[em->next_expr];
+		}
+		if (fold == 0)
+		{
+			em->next_expr++;
+			skip_dead(em);
+			continue;
+		}
+		if (fold == 1)
+		{
+			em->next_expr++;
+			branch(em, then);
+			begin_block(em, then);
+			emit_stmts(em, cwt->stmts);
+			if (em->open)
+				branch(em, done);
+			certain = true;
+			break;
+		}
+
+		taken = expr_taken(em, cwt->expr);
 		branch_if(em, taken, then, next);
 		begin_block(em, then);
 		case_discard(em, var);
@@ -2748,8 +2949,13 @@ emit_case(PjEmit *em, PLpgSQL_stmt_case *stmt)
 	}
 
 	case_discard(em, var);
-	if (stmt->have_else)
+	if (certain)
+		skip_dead(em);
+	else if (stmt->have_else)
+	{
+		skip_dead(em);
 		emit_stmts(em, stmt->else_stmts);
+	}
 	else
 	{
 		plllvm_ir_declare(em->ir, "declare void @plllvm_pj_case_not_found()");
@@ -2784,6 +2990,7 @@ emit_if(PjEmit *em, PLpgSQL_stmt_if *stmt)
 	List	   *conds = list_make1(stmt->cond);
 	List	   *bodies = list_make1(stmt->then_body);
 	int			boxed0 = em->nboxed;
+	bool		certain = false;
 
 	foreach_ptr(PLpgSQL_if_elsif, elif, stmt->elsif_list)
 	{
@@ -2794,11 +3001,36 @@ emit_if(PjEmit *em, PLpgSQL_stmt_if *stmt)
 	for (int i = 0; i < list_length(conds); i++)
 	{
 		PLpgSQL_expr *cond = list_nth(conds, i);
-		const char *taken = expr_taken(em, cond);
+		const char *taken;
 		const char *then = plllvm_ir_label(em->ir);
 		const char *next = plllvm_ir_label(em->ir);
 		bool		pending = em->poll_pending;
+		int8		fold;
 
+		/* what follows a condition that is true is not walked */
+		skip_dead(em);
+		fold = em->folds[em->next_expr];
+		if (fold == 0)
+		{
+			/* the arm does not run, nor is its condition evaluated */
+			em->next_expr++;
+			skip_dead(em);
+			continue;
+		}
+		if (fold == 1)
+		{
+			/* the arm runs, and no other */
+			em->next_expr++;
+			branch(em, then);
+			begin_block(em, then);
+			emit_stmts(em, list_nth(bodies, i));
+			if (em->open)
+				branch(em, done);
+			certain = true;
+			break;
+		}
+
+		taken = expr_taken(em, cond);
 		branch_if(em, taken, then, next);
 		begin_block(em, then);
 		emit_stmts(em, list_nth(bodies, i));
@@ -2808,12 +3040,25 @@ emit_if(PjEmit *em, PLpgSQL_stmt_if *stmt)
 		em->poll_pending = pending;
 	}
 
-	emit_stmts(em, stmt->else_body);
-	if (em->open)
-		branch(em, done);
+	skip_dead(em);
+	if (!certain)
+	{
+		emit_stmts(em, stmt->else_body);
+		if (em->open)
+			branch(em, done);
+	}
 	begin_block(em, done);
 
 	poll_if_boxed(em, boxed0);
+}
+
+/* past the expressions of the arms that the event excludes */
+static void
+skip_dead(PjEmit *em)
+{
+	while (em->next_expr < list_length(em->h->exprs) &&
+		   em->dead[em->next_expr])
+		em->next_expr++;
 }
 
 /*

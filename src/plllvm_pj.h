@@ -85,6 +85,7 @@ typedef struct plllvm_pj_info
 } plllvm_pj_info;
 
 struct Trigger;
+struct TriggerData;
 struct PjVariant;
 struct PjHarvest;
 struct PjLevel;
@@ -241,6 +242,9 @@ typedef struct PjExpr
 	PjCast	   *cast;			/* guard of the cast, if there is one */
 	uint64		cast_gen;
 	Const	   *folded;
+	List	   *guards;			/* what the arm it is in needs: for each
+								 * condition 2 * its expression + whether it
+								 * is to be true, outermost first */
 } PjExpr;
 
 /* what the translator found in a function, once per pre-check */
@@ -260,6 +264,16 @@ typedef struct PjScope
 	bool		has_notice;		/* a RAISE may have an effect a deopt would
 								 * repeat */
 } PjScope;
+
+/*
+ * What an event decides: the values of TG_OP, TG_WHEN and TG_LEVEL, and the
+ * datums that hold them, so that a condition on them folds
+ */
+typedef struct PjFold
+{
+	int			dno[3];
+	Datum		val[3];
+} PjFold;
 
 typedef enum PjSiteKind
 {
@@ -283,6 +297,8 @@ typedef struct PjVariant
 	struct PjVariant *next;
 	int			opt_level;
 	int			codegen;
+	uint32		event;			/* of a trigger function: the timing, the
+								 * level and the operation, else 0 */
 	plllvm_jit_module *mod;
 	PjCode		code;
 	bool		failed;
@@ -431,6 +447,8 @@ extern void plllvm_pj_list_hook(ParamListInfo li,
 extern void plllvm_pj_rec_store(PjCtx *ctx, int dno, HeapTuple tup,
 								TupleDesc desc, uint64 *prev_id);
 extern const char *plllvm_pj_trig_reason(const struct Trigger *trigger);
+extern void plllvm_pj_trig_fold(struct PLpgSQL_function *func,
+								struct TriggerData *td, PjFold *fold);
 
 /* plllvm_plpgsql.c */
 extern struct PLpgSQL_plugin *plllvm_pj_plugin(void);
@@ -440,7 +458,7 @@ extern ParamFetchHook plllvm_pj_stock_fetch(void);
 /* plllvm_pj_translate.c */
 extern void plllvm_pj_scope(struct PLpgSQL_function *func, PjScope *scope);
 extern bool plllvm_pj_per_argtypes(struct PLpgSQL_function *func);
-extern void plllvm_pj_classify(PjScope *scope);
+extern void plllvm_pj_classify(PjScope *scope, const PjFold *fold);
 extern const char *plllvm_pj_harvest(struct PLpgSQL_function *func,
 									 const PjScope *scope, PjHarvest *h);
 typedef enum PjEmitResult
@@ -451,7 +469,7 @@ typedef enum PjEmitResult
 } PjEmitResult;
 
 extern PjEmitResult plllvm_pj_emit(struct PLpgSQL_function *func, PjHarvest *h,
-								   PjVariant *v);
+								   PjVariant *v, const PjFold *fold);
 extern const char *plllvm_pj_stmt_typename(void *stmt);
 extern struct PjCast *plllvm_pj_cast_get(Oid srctype, int32 srctypmod,
 										 Oid dsttype, int32 dsttypmod,

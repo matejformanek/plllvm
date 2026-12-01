@@ -52,6 +52,7 @@
 #include "executor/execExpr.h"
 #include "plpgsql.h"
 #include "utils/builtins.h"
+#include "utils/datum.h"
 #include "utils/expandedrecord.h"
 #include "utils/rel.h"
 #include "utils/typcache.h"
@@ -450,4 +451,52 @@ plllvm_pj_trig_ret(PjCtx *ctx, FunctionCallInfo fcinfo, Datum value,
 
 	MemoryContextSwitchTo(oldcxt);
 	return PointerGetDatum(rettup);
+}
+
+/*
+ * What a trigger event decides: the values that PL/pgSQL gives TG_OP, TG_WHEN
+ * and TG_LEVEL, read by its own functions on a stand-in of its own that holds
+ * this call's TriggerData, and the datums that hold them.  The values are
+ * copied into the current memory context.
+ */
+void
+plllvm_pj_trig_fold(PLpgSQL_function *func, TriggerData *td, PjFold *fold)
+{
+	static const PLpgSQL_promise_type kinds[3] = {PLPGSQL_PROMISE_TG_OP,
+	PLPGSQL_PROMISE_TG_WHEN, PLPGSQL_PROMISE_TG_LEVEL};
+	MemoryContext oldcxt = CurrentMemoryContext;
+	PjLevel		lv = {0};
+	PjHarvest	h = {0};
+	PLpgSQL_execstate *estate;
+
+	lv.cxt = AllocSetContextCreate(oldcxt, "plllvm - pj event",
+								   ALLOCSET_SMALL_SIZES);
+	lv.datum_cxt = lv.cxt;
+	h.func = func;
+	estate = plllvm_pj_estate(&lv, &h);
+	estate->trigdata = td;
+
+	for (int k = 0; k < 3; k++)
+	{
+		fold->dno[k] = -1;
+		fold->val[k] = (Datum) 0;
+		for (int dno = 0; dno < func->ndatums; dno++)
+		{
+			PLpgSQL_datum *datum = estate->datums[dno];
+			Oid			typeid;
+			int32		typmod;
+			Datum		value;
+			bool		isnull;
+
+			if (datum->dtype != PLPGSQL_DTYPE_PROMISE ||
+				((PLpgSQL_var *) datum)->promise != kinds[k])
+				continue;
+			plllvm_pj_plugin()->eval_datum(estate, datum, &typeid, &typmod,
+										   &value, &isnull);
+			fold->dno[k] = dno;
+			fold->val[k] = datumCopy(value, false, -1);
+			break;
+		}
+	}
+	MemoryContextDelete(lv.cxt);
 }

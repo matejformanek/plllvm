@@ -118,7 +118,8 @@ NOTICE:  flagged 8
 COMMIT;
 SELECT pj_expect('pe_fold()', 'compiled') \gset
 -- an arm that a call takes late: the entry looks again at its 1st, 2nd, 4th, 8th
--- waiting call, and compiles at the one that finds every expression planned
+-- waiting call, and compiles at the one that finds every expression planned:
+-- both arms are taken by the 6th call, and the 8th waiting call is the 10th
 CREATE TABLE pe_r (id int, a int);
 CREATE FUNCTION pe_rare() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN
@@ -132,6 +133,68 @@ INSERT INTO pe_r SELECT g, CASE g WHEN 3 THEN 100 WHEN 6 THEN 200 ELSE g END FRO
 NOTICE:  a 3
 NOTICE:  b 6
 SELECT pj_expect('pe_rare()', 'waiting') \gset
-INSERT INTO pe_r SELECT g, g FROM generate_series(8, 9) g;
+INSERT INTO pe_r SELECT g, g FROM generate_series(8, 10) g;
 SELECT pj_expect('pe_rare()', 'compiled') \gset
+COMMIT;
+-- an arm that only another event takes: after the function is compiled for
+-- INSERT, the first UPDATE leaves it waiting, and the entry looks again at
+-- its 1st, 2nd and 4th call, not at a count that the earlier waiting ran up
+CREATE TABLE pe_u (id int, a int);
+CREATE FUNCTION pe_two() RETURNS trigger LANGUAGE :pj_lang AS $$
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.a > OLD.a THEN RAISE NOTICE 'up %', NEW.id; ELSE RAISE NOTICE 'down %', NEW.id; END IF;
+  ELSE
+    IF NEW.a = 100 THEN RAISE NOTICE 'big %', NEW.id; END IF;
+    RAISE NOTICE 'new %', NEW.id;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER t_u BEFORE INSERT OR UPDATE ON pe_u FOR EACH ROW EXECUTE FUNCTION pe_two();
+BEGIN;
+INSERT INTO pe_u SELECT g, CASE g WHEN 9 THEN 100 ELSE g END FROM generate_series(1, 17) g;
+NOTICE:  new 1
+NOTICE:  new 2
+NOTICE:  new 3
+NOTICE:  new 4
+NOTICE:  new 5
+NOTICE:  new 6
+NOTICE:  new 7
+NOTICE:  new 8
+NOTICE:  big 9
+NOTICE:  new 9
+NOTICE:  new 10
+NOTICE:  new 11
+NOTICE:  new 12
+NOTICE:  new 13
+NOTICE:  new 14
+NOTICE:  new 15
+NOTICE:  new 16
+NOTICE:  new 17
+SELECT pj_expect('pe_two()', 'compiled') \gset
+UPDATE pe_u SET a = a + 1 WHERE id = 1;
+NOTICE:  up 1
+SELECT pj_expect('pe_two()', 'waiting') \gset
+UPDATE pe_u SET a = a - 1 WHERE id = 2;
+NOTICE:  down 2
+UPDATE pe_u SET a = a - 1 WHERE id = 3;
+NOTICE:  down 3
+SELECT pj_expect('pe_two()', 'interpreted:replan') \gset
+UPDATE pe_u SET a = a + 1 WHERE id = 3;
+NOTICE:  up 3
+SELECT pj_expect('pe_two()', 'compiled') \gset
+COMMIT;
+-- a condition is folded only when it is made of the event and constants: a
+-- call that the row's values skip is never evaluated
+CREATE TABLE pe_z (id int);
+CREATE FUNCTION pe_raise() RETURNS trigger LANGUAGE :pj_lang AS $$
+BEGIN
+  IF NEW.id = 99 AND chr(length(TG_OP) - 6) = 'x' THEN RAISE NOTICE 'never'; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER t_z BEFORE INSERT ON pe_z FOR EACH ROW EXECUTE FUNCTION pe_raise();
+BEGIN;
+INSERT INTO pe_z SELECT g FROM generate_series(1, 3) g;
+SELECT pj_expect('pe_raise()', 'compiled') \gset
+INSERT INTO pe_z SELECT g FROM generate_series(4, 6) g;
 COMMIT;

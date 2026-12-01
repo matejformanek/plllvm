@@ -127,6 +127,8 @@ typedef struct PjEntry
 	PjHarvest  *harvest;
 	int			frames;			/* compiled calls running */
 	bool		waiting;		/* see translate_guarded() */
+	int64		wait_calls;		/* calls that found it waiting since it last
+								 * translated, see wait_due() */
 	bool		per_argtypes;	/* funccache has a struct per argument types,
 								 * so a route proves the struct only through
 								 * fn_extra */
@@ -229,14 +231,16 @@ static Datum fall_back_retry(FunctionCallInfo fcinfo, PjEntry *e,
 							 const char *path);
 static PjMay may_translate(PLpgSQL_function *func, PjEntry *e,
 						   bool replacing);
-static bool seen_step(PLpgSQL_function *func, PjEntry *e);
+static bool seen_step(PLpgSQL_function *func, PjEntry *e, TriggerData *td);
 static bool translate_guarded(PLpgSQL_function *func, PjEntry *e,
-							  PjScope *scope);
-static bool variant_guarded(PLpgSQL_function *func, PjEntry *e);
+							  PjScope *scope, TriggerData *td);
+static bool variant_guarded(PLpgSQL_function *func, PjEntry *e,
+							TriggerData *td);
 static Datum run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo,
 						  PjEntry *e);
 static Datum wait_step(PLpgSQL_function *func, FunctionCallInfo fcinfo,
 					   PjEntry *e);
+static bool wait_due(PjEntry *e);
 static Datum run(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e,
 				 PjVariant *v);
 static void activation_end(PLpgSQL_function *func, PjEntry *e,
@@ -251,7 +255,7 @@ static void pj_mark_running(PjCtx *ctx);
 static PLpgSQL_expr *pj_frame_expr(PjCtx *ctx);
 static bool pj_outer_runs(PjCtx *ctx, PLpgSQL_expr *expr);
 static bool pj_any_in_use(PjEntry *e);
-static PjVariant *variant_find(PjHarvest *h);
+static PjVariant *variant_find(PjHarvest *h, uint32 event);
 static void decline(PjEntry *e, const char *reason);
 static void decline_idle(PjEntry *e, const char *reason);
 static void release_harvest(PjEntry *e);
@@ -266,6 +270,27 @@ static inline bool
 routable(PjEntry *e)
 {
 	return e->state == PJ_DECLINED && !e->stale && e->top == NULL;
+}
+
+/* the TriggerData of a call, or NULL */
+static inline TriggerData *
+trigger_data(FunctionCallInfo fcinfo)
+{
+	return CALLED_AS_TRIGGER(fcinfo) ? (TriggerData *) fcinfo->context : NULL;
+}
+
+/*
+ * What a variant of a trigger function is made for: the timing and the level
+ * and the operation of the event.  TG_OP, TG_WHEN and TG_LEVEL are constants
+ * of it, so that the arms of a function that branches on them can be told
+ * that no call of the variant will take.
+ */
+static inline uint32
+trigger_event(TriggerData *td)
+{
+	return td == NULL ? 0 :
+		td->tg_event & (TRIGGER_EVENT_OPMASK | TRIGGER_EVENT_ROW |
+						TRIGGER_EVENT_TIMINGMASK);
 }
 
 Datum
@@ -354,7 +379,7 @@ slow(FunctionCallInfo fcinfo)
 			route_fill(func, e, fresh);
 			return fall_back(fcinfo, e, e->declined_path);
 		case PJ_SEEN:
-			if (!seen_step(func, e))
+			if (!seen_step(func, e, trigger_data(fcinfo)))
 				return fall_back_retry(fcinfo, e, e->last_path);
 			break;
 		case PJ_COMPILED:
@@ -554,7 +579,7 @@ fall_back_retry(FunctionCallInfo fcinfo, PjEntry *e, const char *path)
 			(e->state == PJ_SEEN || e->state == PJ_COMPILED))
 		{
 			e->state = PJ_SEEN;
-			seen_step(func, e);
+			seen_step(func, e, trigger_data(fcinfo));
 		}
 		fcinfo->isnull = isnull;
 	}
@@ -738,11 +763,20 @@ may_translate(PLpgSQL_function *func, PjEntry *e, bool replacing)
  * e->last_path says why not.
  */
 static bool
-seen_step(PLpgSQL_function *func, PjEntry *e)
+seen_step(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 {
 	PjScope		scope;
+	PjFold		fold;
 
 	e->retry = false;
+
+	/* a trigger function that waits looks again at calls ever further apart */
+	if (td != NULL && e->waiting && !wait_due(e))
+	{
+		e->last_path = "waiting";
+		return false;
+	}
+
 	switch (may_translate(func, e, true))
 	{
 		case PJ_MAY_NOT:
@@ -762,7 +796,9 @@ seen_step(PLpgSQL_function *func, PjEntry *e)
 		return false;
 	}
 
-	plllvm_pj_classify(&scope);
+	if (td != NULL)
+		plllvm_pj_trig_fold(func, td, &fold);
+	plllvm_pj_classify(&scope, td != NULL ? &fold : NULL);
 	if (scope.nnotsimple > 0)
 	{
 		decline_idle(e, "not simple");
@@ -798,7 +834,7 @@ seen_step(PLpgSQL_function *func, PjEntry *e)
 		e->deopt_expr = -1;
 	}
 
-	return translate_guarded(func, e, &scope);
+	return translate_guarded(func, e, &scope, td);
 }
 
 /* what a translation builds, for build_in_subxact() */
@@ -808,6 +844,7 @@ typedef struct PjBuild
 	const PjScope *scope;		/* NULL: add the variant to the harvest */
 	PjHarvest  *harvest;
 	PjVariant  *variant;
+	TriggerData *td;			/* of the call that translates, or NULL */
 	MemoryContext tmp;			/* holds the harvest until it is published */
 	const char *reason;			/* why the function is declined, or NULL */
 	PjEmitResult emitted;
@@ -836,9 +873,18 @@ build_run(PjBuild *b)
 		b->variant = MemoryContextAllocZero(cxt, sizeof(PjVariant));
 		b->variant->opt_level = plllvm_pj_opt_level;
 		b->variant->codegen = plllvm_pj_codegen;
+		b->variant->event = trigger_event(b->td);
 	}
 
-	b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant);
+	if (b->td != NULL)
+	{
+		PjFold		fold;
+
+		plllvm_pj_trig_fold(b->func, b->td, &fold);
+		b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant, &fold);
+	}
+	else
+		b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant, NULL);
 }
 
 /*
@@ -896,13 +942,15 @@ build_in_subxact(PjBuild *b)
  * is built in a temporary context and published last.
  */
 static bool
-translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope)
+translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope,
+				  TriggerData *td)
 {
 	PjBuild		b = {func, scope};
 	ErrorData  *edata;
 	instr_time	start;
 	instr_time	elapsed;
 
+	b.td = td;
 	plllvm_pj_count.attempts++;
 	INSTR_TIME_SET_CURRENT(start);
 
@@ -942,6 +990,7 @@ translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope)
 	else
 	{
 		e->waiting = false;
+		e->wait_calls = 0;
 		INSTR_TIME_SET_CURRENT(elapsed);
 		INSTR_TIME_SUBTRACT(elapsed, start);
 		b.variant->translate_ms = INSTR_TIME_GET_MILLISEC(elapsed);
@@ -967,7 +1016,7 @@ translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope)
  * marks the variant, the others keep running.
  */
 static bool
-variant_guarded(PLpgSQL_function *func, PjEntry *e)
+variant_guarded(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 {
 	PjHarvest  *h = e->harvest;
 	PjVariant  *v = MemoryContextAllocZero(h->cxt, sizeof(PjVariant));
@@ -976,8 +1025,10 @@ variant_guarded(PLpgSQL_function *func, PjEntry *e)
 	instr_time	start;
 	instr_time	elapsed;
 
+	b.td = td;
 	v->opt_level = plllvm_pj_opt_level;
 	v->codegen = plllvm_pj_codegen;
+	v->event = trigger_event(td);
 	plllvm_pj_count.attempts++;
 	INSTR_TIME_SET_CURRENT(start);
 
@@ -1018,6 +1069,7 @@ variant_guarded(PLpgSQL_function *func, PjEntry *e)
 	v->mod->translate_ms = v->translate_ms;
 	v->next = h->variants;
 	h->variants = v;
+	e->wait_calls = 0;
 	e->translations++;
 	plllvm_pj_count.translations++;
 
@@ -1029,6 +1081,7 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 {
 	PjHarvest  *h = e->harvest;
 	PjVariant  *v;
+	uint32		event;
 
 	/* NULLs are what the interpreter does best, and nothing has run yet */
 	for (int i = 0; i < fcinfo->nargs; i++)
@@ -1076,7 +1129,8 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 						 e->declined_path : "interpreted:guard miss");
 	}
 
-	v = variant_find(h);
+	event = trigger_event(trigger_data(fcinfo));
+	v = variant_find(h, event);
 	if (v == NULL)
 	{
 		switch (may_translate(func, e, false))
@@ -1088,9 +1142,9 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 			case PJ_MAY:
 				break;
 		}
-		if (!variant_guarded(func, e))
+		if (!variant_guarded(func, e, trigger_data(fcinfo)))
 			return fall_back(fcinfo, e, e->last_path);
-		v = variant_find(h);
+		v = variant_find(h, event);
 	}
 
 	if (v->failed)
@@ -1112,13 +1166,36 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 }
 
 /* a variant waiting for plans: translate again once none is missing */
+/*
+ * A trigger function that waits for plans is looked at again at its 1st, 2nd,
+ * 4th, 8th waiting call and so on, and at every 1,024th once past that: a
+ * look walks its statements, which a trigger that fires for every row of a
+ * statement must not pay at every call.  The count starts again when the
+ * function is translated.  Other functions are looked at every call, as
+ * before.
+ */
+static bool
+wait_due(PjEntry *e)
+{
+	int64		n = ++e->wait_calls;
+
+	return n <= 1024 ? (n & (n - 1)) == 0 : n % 1024 == 0;
+}
+
 static Datum
 wait_step(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 {
 	PjScope		scope;
+	PjFold		fold;
+	TriggerData *td = trigger_data(fcinfo);
+
+	if (td != NULL && !wait_due(e))
+		return fall_back(fcinfo, e, "waiting");
 
 	plllvm_pj_scope(func, &scope);
-	plllvm_pj_classify(&scope);
+	if (td != NULL)
+		plllvm_pj_trig_fold(func, td, &fold);
+	plllvm_pj_classify(&scope, td != NULL ? &fold : NULL);
 	if (scope.nunplanned == 0)
 	{
 		e->state = PJ_SEEN;
@@ -1589,13 +1666,22 @@ interp(FunctionCallInfo fcinfo, PjEntry *e)
 	return interp_marked(fcinfo, e);
 }
 
+/*
+ * The variant for the session's options and the event: the key has the
+ * timing, the level and the operation, so that CREATE OR REPLACE TRIGGER,
+ * which keeps the trigger and its function, finds the one it is for.
+ * PJ_ANY_EVENT is for the views, which look for any.
+ */
+#define PJ_ANY_EVENT	PG_UINT32_MAX
+
 static PjVariant *
-variant_find(PjHarvest *h)
+variant_find(PjHarvest *h, uint32 event)
 {
 	for (PjVariant *v = h->variants; v != NULL; v = v->next)
 	{
 		if (v->opt_level == plllvm_pj_opt_level &&
-			v->codegen == plllvm_pj_codegen)
+			v->codegen == plllvm_pj_codegen &&
+			(event == PJ_ANY_EVENT || v->event == event))
 			return v;
 	}
 	return NULL;
@@ -1683,7 +1769,7 @@ plllvm_pj_infos(Oid fn, plllvm_pj_info **infos)
 
 		if (h != NULL)
 		{
-			PjVariant  *v = variant_find(h);
+			PjVariant  *v = variant_find(h, PJ_ANY_EVENT);
 
 			info->has_harvest = true;
 			foreach_ptr(PjExpr, pe, h->exprs)
@@ -1723,7 +1809,7 @@ plllvm_pj_ir_text(Oid fn)
 
 		if (e->stale || e->fn_oid != fn || e->harvest == NULL)
 			continue;
-		v = variant_find(e->harvest);
+		v = variant_find(e->harvest, PJ_ANY_EVENT);
 		if (v != NULL && !v->failed && !v->waiting)
 		{
 			hash_seq_term(&seq);
