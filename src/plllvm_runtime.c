@@ -81,6 +81,7 @@ const plllvm_host_symbol plllvm_host_symbols[] =
 	{"plllvm_pj_fors_close", (void *) plllvm_pj_fors_close},
 	{"plllvm_pj_datum", (void *) plllvm_pj_datum},
 	{"plllvm_pj_rec_init", (void *) plllvm_pj_rec_init},
+	{"plllvm_pj_rec_setfield", (void *) plllvm_pj_rec_setfield},
 	{"plllvm_pj_trig_enter", (void *) plllvm_pj_trig_enter},
 	{"plllvm_pj_trig_ret", (void *) plllvm_pj_trig_ret},
 	{"plllvm_pj_trig_no_return", (void *) plllvm_pj_trig_no_return},

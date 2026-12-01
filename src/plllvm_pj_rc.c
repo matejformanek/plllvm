@@ -283,6 +283,33 @@ plllvm_pj_rec_init(PjCtx *ctx, int32 dno)
 }
 
 /*
+ * The assignment of a value to a field of a record declared record, as
+ * exec_assign_value() makes it.  The stand-in has no cast cache, so the value
+ * goes to the type of the field here (plllvm_pj_convert(), which builds the
+ * cast as get_cast_hashentry() does, domain checks included), and the
+ * assignment then has a value of the type of the field.  The field is looked
+ * up by the evaluation of its datum, which raises where the record has none.
+ */
+void
+plllvm_pj_rec_setfield(PjCtx *ctx, int32 dno, Datum value, bool isnull,
+					   Oid vtype, int32 vtypmod)
+{
+	PjLevel    *lv = plllvm_pj_level(ctx);
+	PLpgSQL_datum *field = lv->estate->datums[dno];
+	Oid			ftype;
+	int32		ftypmod;
+	Datum		old;
+	bool		oldnull;
+
+	plllvm_pj_plugin()->eval_datum(lv->estate, field, &ftype, &ftypmod, &old,
+								   &oldnull);
+	value = plllvm_pj_convert(ctx, value, &isnull, vtype, vtypmod, ftype,
+							  ftypmod);
+	plllvm_pj_plugin()->assign_value(lv->estate, field, value, isnull, ftype,
+									 ftypmod);
+}
+
+/*
  * A row of a query into a record declared record, as exec_for_query() and,
  * under it, exec_move_row() assign it: tup is NULL for the row of NULLs of a
  * query with no rows.  The record keeps its expanded record while that is the

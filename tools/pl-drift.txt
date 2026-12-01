@@ -34,7 +34,7 @@ src/backend/executor/execExpr.c ExecInitExprRec 588a441ad7212cd4  # the step of 
 # again, but which fields of the state they read is to be checked again
 src/pl/plpgsql/src/pl_exec.c exec_eval_datum 6448348fd3b403dc  # a record and its fields; also the model of the row of the OUT parameters
 src/pl/plpgsql/src/pl_exec.c plpgsql_estate_setup 7cea0c8bc8f833d1  # the pointers it gives a plugin, the parameter hooks
-src/pl/plpgsql/src/pl_exec.c exec_assign_value eaf6c9f28c688caf  # the start of a record
+src/pl/plpgsql/src/pl_exec.c exec_assign_value eaf6c9f28c688caf  # the start of a record, a field of one
 src/pl/plpgsql/src/pl_exec.c instantiate_empty_record_variable 0a0a3ec59c6a99fc  # 55000
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_compile 76c4a7048bc55eb5  # for a record and its fields
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_recfield b01b03d40ca8288f  # the step of a field; its type check is also copied

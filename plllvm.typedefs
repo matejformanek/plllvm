@@ -69,6 +69,7 @@ ExecProcNodeMtd
 ExecRowMark
 ExpandedObjectHeader
 ExpandedObjectMethods
+ExpandedRecordFieldInfo
 ExpandedRecordHeader
 Expr
 ExprBucket
@@ -228,6 +229,7 @@ PLpgSQL_nsitem_type
 PLpgSQL_plugin
 PLpgSQL_promise_type
 PLpgSQL_rec
+PLpgSQL_recfield
 PLpgSQL_resolve_option
 PLpgSQL_row
 PLpgSQL_rwopt

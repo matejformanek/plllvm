@@ -35,6 +35,8 @@
 #include "postgres.h"
 
 #include "access/htup_details.h"
+#include "access/sysattr.h"
+#include "catalog/heap.h"
 #include "access/transam.h"
 #include "catalog/pg_cast.h"
 #include "catalog/pg_proc.h"
@@ -227,6 +229,8 @@ static void emit_stmts(PjEmit *em, List *stmts);
 static void emit_stmt(PjEmit *em, PLpgSQL_stmt *stmt);
 static void emit_block(PjEmit *em, PLpgSQL_stmt_block *block);
 static void emit_assign(PjEmit *em, PLpgSQL_stmt_assign *stmt);
+static void emit_assign_field(PjEmit *em, PLpgSQL_stmt_assign *stmt);
+static const char *field_target_reason(PLpgSQL_function *func, int dno);
 static void emit_assign_expr(PjEmit *em, PLpgSQL_var *var, int dno,
 							 const void *owner);
 static void emit_execsql(PjEmit *em, PLpgSQL_stmt_execsql *stmt);
@@ -377,6 +381,14 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 				PLpgSQL_stmt_assign *assign = (PLpgSQL_stmt_assign *) stmt;
 				PLpgSQL_var *var;
 
+				if (func->datums[assign->varno]->dtype == PLPGSQL_DTYPE_RECFIELD)
+				{
+					reason = field_target_reason(func, assign->varno);
+					if (reason != NULL)
+						return reason;
+					scope_expr(w, assign->expr, assign->expr, InvalidOid, -1);
+					return NULL;
+				}
 				reason = var_reason(func, assign->varno);
 				if (reason != NULL)
 					return reason;
@@ -731,6 +743,24 @@ var_reason(PLpgSQL_function *func, int dno)
 		var->datatype->typtype == TYPTYPE_DOMAIN)
 		return psprintf("datum:%s", var->datatype->typname);
 
+	return NULL;
+}
+
+/*
+ * Why a field of a record cannot be assigned: a record that is not declared
+ * with a type has the fields of the row it holds, which the helper looks up
+ * at each call, and a system column is no target
+ */
+static const char *
+field_target_reason(PLpgSQL_function *func, int dno)
+{
+	PLpgSQL_recfield *field = (PLpgSQL_recfield *) func->datums[dno];
+	PLpgSQL_rec *rec = (PLpgSQL_rec *) func->datums[field->recparentno];
+
+	if (rec->rectypeid != RECORDOID)
+		return "datum:record field";
+	if (SystemAttributeByName(field->fieldname) != NULL)
+		return "datum:system column";
 	return NULL;
 }
 
@@ -2756,8 +2786,43 @@ emit_block(PjEmit *em, PLpgSQL_stmt_block *block)
 static void
 emit_assign(PjEmit *em, PLpgSQL_stmt_assign *stmt)
 {
+	if (em->func->datums[stmt->varno]->dtype == PLPGSQL_DTYPE_RECFIELD)
+	{
+		emit_assign_field(em, stmt);
+		return;
+	}
 	emit_assign_expr(em, (PLpgSQL_var *) em->func->datums[stmt->varno],
 					 stmt->varno, stmt->expr);
+}
+
+/*
+ * The next expression into a field of a record: the value, then the helper,
+ * which casts it to the type of the field and stores it.  An error of that
+ * names the statement, not the expression.
+ */
+static void
+emit_assign_field(PjEmit *em, PLpgSQL_stmt_assign *stmt)
+{
+	const char *datum;
+	const char *isnull;
+	PjExpr	   *pe;
+
+	em->hold_reset = true;
+	expr_value(em, stmt->expr, &datum, &isnull);
+	em->hold_reset = false;
+
+	pe = list_nth(em->h->exprs, em->next_expr - 1);
+	if (pe->h1 != PJ_H1_READY)
+		return;
+
+	if (em->cur != pe->pos)
+		set_pos(em, pe->pos);
+	plllvm_ir_declare(em->ir,
+					  "declare void @plllvm_pj_rec_setfield(ptr, i32, i64, i1, i32, i32)");
+	plllvm_ir_emit(em->ir,
+				   "call void @plllvm_pj_rec_setfield(ptr %%ctx, i32 %d, i64 %s, i1 %s, i32 %u, i32 %d)",
+				   stmt->varno, datum, isnull, pe->type, pe->typmod);
+	held_reset(em);
 }
 
 /* the next expression into a variable, as exec_assign_value() */

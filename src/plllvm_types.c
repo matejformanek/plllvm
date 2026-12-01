@@ -933,6 +933,7 @@ void	   *referenced_functions[] =
 	plllvm_pj_fors_close,
 	plllvm_pj_datum,
 	plllvm_pj_rec_init,
+	plllvm_pj_rec_setfield,
 	plllvm_pj_trig_enter,
 	plllvm_pj_trig_ret,
 	plllvm_pj_trig_no_return,
