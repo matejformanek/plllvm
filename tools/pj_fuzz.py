@@ -98,13 +98,15 @@ refilled.  The table is printed after every call, so a write that differs is
 a difference.  The run fails if fewer than --floor-dml of the programs ran a
 statement that writes through SPI in compiled code.
 --mode fors writes the programs of sql with FOR loops over a query: scalar
-targets, row counts around the batches of 10 and 50, a query that raises
+targets and a record, whose fields the body reads in expressions and
+statements, row counts around the batches of 10 and 50, a query that raises
 at a row, labelled EXIT and CONTINUE across loops, RETURN in a body, statements
 of the body, and FOR UPDATE.  The run fails if fewer than --floor-fors of the
-programs with such a loop ran SQL compiled, and --floor-fors-pure of the
-programs of loops alone, whose only SQL is the loops' queries, ran one
-(sql_execs counts the query of a loop once).  The programs have a
-statement_timeout of a minute, which a loaded machine does not reach.
+programs with such a loop, or --floor-fors-rec of those with a loop into a
+record, ran SQL compiled, or --floor-fors-pure of the programs of loops
+alone, whose only SQL is the loops' queries, ran one (sql_execs counts the
+query of a loop once).  The programs have a statement_timeout of a minute,
+which a loaded machine does not reach.
 --mode row writes functions with OUT parameters (one, several, INOUT) and
 with a composite result: RETURN ROW(...), a cast to the row type of a table,
 a call of a function that returns it, NULL, RECORD, and the row type of a table
@@ -135,7 +137,8 @@ Usage: pj_fuzz.py --psql <psql> --host <dir> --port <port> [--n N] [--start I]
                   [--seed S] [--opt-level 0|2|3] [--out dir] [--floor 0.5]
                   [--mode flat|rec|ref|elem|sql|dml|fors|row] [--cx] [--floor-cx 0.15]
                   [--floor-elem 0.9] [--floor-sql 0.4] [--floor-into 0.3]
-                  [--floor-dml 0.25] [--floor-fors 0.4] [--floor-fors-pure 0.4] [--floor-row 0.6] [--floor-recover 0.9]
+                  [--floor-dml 0.25] [--floor-fors 0.4] [--floor-fors-pure 0.4]
+                  [--floor-fors-rec 0.4] [--floor-row 0.6] [--floor-recover 0.9]
 """
 import argparse
 import os
@@ -2142,6 +2145,7 @@ class SqlGen:
         self.pure = False           # no statement but the loops' queries
         self.labels = []            # of the loops around the statement
         self.nfors = 0
+        self.nrec = 0               # of the loops, those into the record rc
 
     def collect(self):
         return " r := r || found::text || coalesce(tx, '-') || coalesce(ix::text, '-') || coalesce(big::text, '-');"
@@ -2262,7 +2266,8 @@ class SqlGen:
 
     def fors_loop(self, d, raising=False):
         """A FOR over a query with integer and text targets (i, tx), or one
-        integer (i), and a body of statements and of ways out of the loop."""
+        integer (i), or the record rc, and a body of statements and of ways out
+        of the loop."""
         r = self.r
         self.nfors += 1
         cnt = r.choice(["1", "10", "11", "60", "61", "n * 11", "n * 11", "3 + n"])
@@ -2288,6 +2293,15 @@ class SqlGen:
                 if r.random() < 0.3 else "SELECT g, g %% 3 FROM generate_series(1, %s) g" % cnt
         else:
             targets, q = "i", "SELECT g FROM generate_series(1, %s) g WHERE t <> 'x'" % cnt
+        rec = r.random() < 0.35
+        if rec:
+            self.nrec += 1
+            targets = "rc"
+            q = ("SELECT 1 / (%d - g) AS i, 'x' AS tx FROM generate_series(1, 70) g"
+                 % r.choice([5, 11, 40, 61, 90])) if raising else r.choice([
+                     "SELECT g AS i, 'v' || g AS tx FROM generate_series(1, %s) g" % cnt,
+                     "SELECT a AS i, b AS tx FROM sq_t WHERE a > n - 3 ORDER BY a",
+                     "SELECT * FROM (SELECT a AS i, b AS tx FROM sq_t) x WHERE x.i > n - 3 ORDER BY x.i"])
         label = "l%d" % self.nfors
         self.labels.append(label)
         body = []
@@ -2321,7 +2335,25 @@ class SqlGen:
         # what follows a loop that raises is never planned
         after = "" if raising else (" r := r || '/' || found::text || coalesce(i::text, '-') "
                                     "|| coalesce(tx, '-');")
-        return "<<%s>> FOR %s IN %s LOOP %s END LOOP;%s" % (label, targets, q, " ".join(body), after)
+        body = " ".join(body)
+        if rec:
+            # the record's fields where the body reads the loop variable, in
+            # expressions and in statements, and the whole record; no
+            # statement in a branch more, which no warm call might reach
+            for a, b in (("coalesce(i::text, '-') || ','",
+                          "coalesce(rc.i::text, '-') || coalesce(rc.tx, '-') || rc::text"),
+                         ("WHEN i % ", "WHEN rc.i % "), ("AND i % ", "AND rc.i % "),
+                         ("abs(i)", "abs(rc.i)"), ("a = i", "a = rc.i")):
+                body = body.replace(a, b)
+            # the other statements read the loop variables, as with scalars
+            body = "i := rc.i; tx := rc.tx; " + body
+            if not raising:
+                after += " r := r || coalesce(rc.tx, '-') || coalesce(rc::text, '-');"
+                if not self.pure:
+                    # a field in a statement outside the loop over its record
+                    after += (" SELECT count(*)::int INTO ix FROM sq_t WHERE a = rc.i;"
+                              " r := r || coalesce(ix::text, '-');")
+        return "<<%s>> FOR %s IN %s LOOP %s END LOOP;%s" % (label, targets, q, body, after)
 
     def stmt(self, d, loop):
         r = self.r
@@ -2367,6 +2399,7 @@ class SqlProgram:
         if fors and not g.nfors:
             self.body.append(g.fors_loop(1))
         self.has_fors = g.nfors > 0
+        self.has_rec = g.nrec > 0
         self.timeout = "60s" if fors else "10s"
         if fors and r.random() < 0.6:
             # a query that raises at a row, which only an edge call reaches
@@ -2403,7 +2436,7 @@ class SqlProgram:
         o = ("CREATE FUNCTION f(n integer, h integer, t text) RETURNS text "
              "LANGUAGE :lang AS $f$\nDECLARE\n  r text := '';\n  i integer;\n"
              "  tx text; ty text; ix integer; iy integer; big bigint; nn integer NOT NULL := 1;\n"
-             "BEGIN\n")
+             "%sBEGIN\n" % ("  rc record;\n" if self.fors else ""))
         for st in self.body:
             o += "  %s\n" % st
         return o + "  RETURN r;\nEND\n$f$;\n"
@@ -2529,6 +2562,7 @@ def main_sql(args):
         if prog.fors and prog.has_fors:
             tally["fors-programs"] += 1
             tally["fors-pure-programs"] += prog.pure
+            tally["fors-rec-programs"] += prog.has_rec
         if ok and int(st[5]) > 0:
             tally["ran-sql"] += 1
             tally["sql-execs"] += int(st[5])
@@ -2537,6 +2571,7 @@ def main_sql(args):
             if prog.fors and prog.has_fors:
                 tally["fors-ran-sql"] += 1
                 tally["fors-pure-ran-sql"] += prog.pure
+                tally["fors-rec-ran-compiled"] += prog.has_rec
         else:
             reasons["%s %s, last path %s" % (st[0], st[1], st[6]) if ok else "no status"] += 1
         if ok:
@@ -2571,6 +2606,13 @@ def main_sql(args):
         if tally["fors-pure-ran-sql"] < args.floor_fors_pure * tally["fors-pure-programs"]:
             print("pj_fuzz: programs of loops alone that ran their queries compiled below the "
                   "floor of %.0f%%" % (100 * args.floor_fors_pure))
+            failed = True
+        print("  programs with a FOR into a record: %d, ran SQL compiled: %d"
+              % (tally["fors-rec-programs"], tally["fors-rec-ran-compiled"]))
+        if tally["fors-rec-ran-compiled"] < args.floor_fors_rec * tally["fors-rec-programs"] \
+                or not tally["fors-rec-programs"]:
+            print("pj_fuzz: programs with a FOR into a record that ran SQL compiled below "
+                  "the floor of %.0f%%" % (100 * args.floor_fors_rec))
             failed = True
         if tally["fors-ran-sql"] < args.floor_fors * tally["fors-programs"]:
             print("pj_fuzz: programs with a FOR that ran SQL compiled below the floor of %.0f%%"
@@ -3056,6 +3098,7 @@ def main():
     ap.add_argument("--floor-dml", type=float, default=0.25, dest="floor_dml")
     ap.add_argument("--floor-fors", type=float, default=0.4, dest="floor_fors")
     ap.add_argument("--floor-fors-pure", type=float, default=0.4, dest="floor_fors_pure")
+    ap.add_argument("--floor-fors-rec", type=float, default=0.4, dest="floor_fors_rec")
     ap.add_argument("--floor-row", type=float, default=0.6, dest="floor_row")
     ap.add_argument("--floor-recover", type=float, default=0.9, dest="floor_recover")
     ap.add_argument("--debug-inject", dest="debug_inject", default=None,

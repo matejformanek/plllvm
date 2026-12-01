@@ -316,7 +316,8 @@ SELECT pf_big(100000), pf_reopen(3000);
 SELECT pj_expect('pf_big(integer)', 'compiled') \gset
 SELECT pj_expect('pf_reopen(integer)', 'compiled') \gset
 -- B2: the shapes that stay declined, with the reasons: a query that writes,
--- also in a CTE, and a record (EXECUTE and cursors are declined as before)
+-- also in a CTE (EXECUTE and cursors are declined as before); a record is
+-- taken (see pj_records)
 CREATE TABLE pf_log (n int);
 CREATE FUNCTION pf_wr(n int) RETURNS int LANGUAGE :pj_lang AS $$
 DECLARE a int; s int := 0;
@@ -344,7 +345,7 @@ SELECT pf_wr(3), pf_wr2(3), pf_rcd(3);
 
 SELECT pj_expect('pf_wr(integer)', 'declined:fors:writes') \gset
 SELECT pj_expect('pf_wr2(integer)', 'declined:fors:writes') \gset
-SELECT pj_expect('pf_rcd(integer)', 'declined:datum:record') \gset
+SELECT pj_expect('pf_rcd(integer)', 'compiled') \gset
 -- B3: TRUNCATE and ANALYZE between calls: the plan of the loop is stale and
 -- runs; the function stays compiled, with no translation
 CREATE TABLE pf_s (a int) WITH (autovacuum_enabled = false);
@@ -515,3 +516,24 @@ SELECT pf_deopt(99), pf_deopt(1);
 (1 row)
 
 SELECT pj_expect('pf_deopt(integer)', 'compiled') \gset
+-- an error in a statement of a compiled level, caught by an interpreted frame
+-- below it, which is the same function and then analyses a statement again:
+-- its hooks must find the estate they found before.  A NULL argument keeps the
+-- lower level interpreted
+CREATE FUNCTION pf_below(k int, id int) RETURNS int LANGUAGE :pj_lang AS $$
+DECLARE x int; n int; lo int := 0;
+BEGIN
+  IF id IS NULL THEN PERFORM pf_catch(k); SELECT count(*)::int INTO n FROM pf_t WHERE pf_t.id > lo; RETURN n; END IF;
+  SELECT 1 / (pf_t.id - k) INTO x FROM pf_t WHERE pf_t.id = pf_below.id; RETURN x;
+END $$;
+CREATE FUNCTION pf_discard() RETURNS void LANGUAGE plpgsql AS 'BEGIN DISCARD PLANS; END';
+CREATE FUNCTION pf_catch(k int) RETURNS void LANGUAGE plpgsql STABLE AS $$
+BEGIN PERFORM pf_below(k, 1); EXCEPTION WHEN division_by_zero THEN PERFORM pf_discard(); END $$;
+SELECT pf_w('SELECT pf_below(0, NULL), pf_below(0, 1)') \gset
+SELECT pf_below(1, NULL);
+ pf_below 
+----------
+      100
+(1 row)
+
+SELECT pj_expect('pf_below(integer,integer)', 'compiled') \gset

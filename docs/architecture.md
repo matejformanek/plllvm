@@ -19,12 +19,13 @@ plpgsql_jit` (v0.3).
 | `src/plllvm_compile.c` | funccache callbacks, signature and scope checks |
 | `src/plllvm_spi.c` | read-only prepared statements: prepare into a slot, SELECT INTO, result checks (`plllvm_spi_*` host functions) |
 | `src/plllvm_sites.c` | call sites and constants: resolution, rebuild, EXECUTE checks, invalidation callbacks (`plllvm_rt_site_*` host functions) |
-| `src/plllvm_plpgsql.c` | the PL/pgSQL plugin: slot and chaining, `paramCompile` wrapper, trampolines on simple expressions, the Params of compiled code (`param_check`, `param_emit`); with `plllvm_pj.c`, the only file that includes `plpgsql.h` |
+| `src/plllvm_plpgsql.c` | the PL/pgSQL plugin: slot and chaining, `paramCompile` wrapper, trampolines on simple expressions, the Params of compiled code (`param_check`, `param_emit`), the pointers of the plugin struct for `plpgsql_jit`; includes `plpgsql.h` |
 | `src/plllvm_pj.c`, `src/plllvm_pj.h` | `LANGUAGE plpgsql_jit`: the call handler, the side entry of each PL/pgSQL function, translation in a subtransaction, guards, the error context, the counters of `plllvm_pj_stats()`; includes `plpgsql.h` |
 | `src/plllvm_pj_boxed.c` | `plpgsql_jit`: the expressions the compiler does not do, run by the executor on the translator's copy of the planned tree, and the per-transaction state they use; includes no `plpgsql.h` |
 | `src/plllvm_pj_sites.c` | `plpgsql_jit`: the sites, the calls compiled code makes through fmgr and the I/O functions, built per level and transaction; includes no `plpgsql.h` |
+| `src/plllvm_pj_rc.c` | `plpgsql_jit`: records, on a stand-in for PL/pgSQL's execution state: its datums, the reads and writes of a record by PL/pgSQL's own functions, the executor's steps for it, the parameters of a statement that name its fields; includes `plpgsql.h` |
 | `src/plllvm_pj_records.c` | `plpgsql_jit`: the result of a function with OUT parameters or a composite type, the conversion to the declared type at the exit of a call and the tools/pl-drift list of the PostgreSQL functions it takes that from; includes no `plpgsql.h` |
-| `src/plllvm_pj_sql.c` | `plpgsql_jit`: the SQL statements of a function, run by SPI on PL/pgSQL's plans: the shadow estate, the parameter lists, the execution and its result codes, the checks of a statement's plan; includes `plpgsql.h` |
+| `src/plllvm_pj_sql.c` | `plpgsql_jit`: the SQL statements of a function, run by SPI on PL/pgSQL's plans: the parameter lists, the execution and its result codes, the checks of a statement's plan; includes `plpgsql.h` |
 | `src/plllvm_pj_translate.c` | `plpgsql_jit`: scope of a function, the planned trees of its expressions, the casts to their targets, the IR of a function (statements, loops, labels, positions); includes `plpgsql.h` |
 | `src/plllvm_ir.c` | IR text builder: temporaries, blocks, declarations |
 | `src/plllvm_expr.c` | planned expression tree to IR: the check (whole tree or nothing) and the emitter; knows neither LLVM nor PL/pgSQL |
@@ -371,8 +372,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   function's return type" and no expression, so no expression is marked and
   the next call is not sent to PL/pgSQL. A value that is no row, or a result
   that is a domain over a composite type (its CHECK is user code, which a
-  helper must not run), is declined. Not in scope: a composite OUT parameter
-  or a record variable of any kind.
+  helper must not run), is declined. A RETURN of a `record` variable or OUT
+  parameter goes the same way. Not in scope: a composite OUT parameter, or a
+  record of a named type.
 * `PERFORM`, a statement with no `INTO` and a `SELECT INTO` that PL/pgSQL does
   not evaluate as an expression are run by SPI from compiled
   code, on `expr->plan`, the plan the interpreter prepared. PL/pgSQL's
@@ -388,13 +390,15 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     (`setup_param_list()`: a list makes the planner build custom plans), and
     otherwise holds the variables of `paramnos` and "no such parameter" in
     every other slot, without hooks, which a parallel worker needs. Compiled
-    code stores the variables into it as it does for the executor.
+    code stores the variables into it as it does for the executor. Only the
+    list of a statement that names a field of a record has hooks (see Records
+    below), and its fetch hook is called to serialize it too.
   * An analysis of the statement inside the call runs the parser hooks of
     PL/pgSQL, which read `func->cur_estate`, and compiled code has none. A
-    shadow estate, built once per harvest from copies of the variables and
-    records (`copy_plpgsql_datums()`; the function's own datums are never
-    handed out), stands in for it while SPI runs, and is taken away in
-    `PG_FINALLY`, with what `func->cur_estate` held before.
+    stand-in estate of the activation level (see Records below) takes its
+    place while SPI runs, and `PG_FINALLY` puts back what `func->cur_estate`
+    held before: an interpreted frame of the same function, below, may analyse
+    a statement again after a caught error.
   * SPI is connected, atomically, by the first statement of a call and
     finished by `run()` after the result is copied out. FOUND takes the answer
     of the command code as PL/pgSQL gives it; a SELECT with no `INTO` raises
@@ -451,7 +455,42 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     that returns with one open raises an internal error. A plan that is stale
     at the entry is run, as for any read, and a column whose type changed is
     converted per row. A query that writes (`fors:writes`), `FOR` over
-    `EXECUTE` or a cursor, and a record target are declined.
+    `EXECUTE` or a cursor, and a record of a named type as the target
+    (`fors:target`) are declined.
+  * Records. A variable or OUT parameter declared `record` may be the target of
+    a `FOR` over a query, and its fields and the whole of it may be read. It is
+    PL/pgSQL's record, not one of ours: each activation level has a stand-in
+    for `PLpgSQL_execstate` (`plllvm_pj_rc.c`), built on first use in a
+    transaction, with copies of the variables and records
+    (`copy_plpgsql_datums()`; the function's own datums are never handed out)
+    and the fields PL/pgSQL reads on these paths (`func`, `ndatums`, `datums`,
+    `datum_context`, `atomic`, `trigdata`, `evtrigdata`); under assertions
+    every other byte is poison. The record is the expanded record of its copy.
+    A row fills it as `exec_for_query()` does, reusing the expanded record while
+    its descriptor is the one made for the row before, a query with no rows
+    leaves a row of NULLs, and the start of its block sets it to NULL through
+    `exec_assign_value()`. It is read through the `eval_datum` pointer of the
+    plugin struct, so 55000, 42703 and the cache of a field's place are stock's:
+    by a helper at the field's place in a native tree (with the type check of
+    `plpgsql_param_eval_recfield()`), and for a bare record or field. In a tree
+    for the executor, its parameters get PL/pgSQL's own steps
+    (`plpgsql_param_compile()`, with the stand-in in `paramFetchArg`).
+    `plllvm_pj_standin_datum()` says which datums the stand-in keeps. A field
+    may be a parameter of any statement for SPI, the whole record of none. The
+    parameter list of such a statement gets two hooks
+    (`plllvm_pj_list_hook()`): for the field, `paramFetch` calls
+    `plpgsql_param_fetch()` and `paramCompile` calls `plpgsql_param_compile()`,
+    both on the stand-in; for a variable they take the parameter that the code
+    has put into the list. So SPI reads a field when it does for PL/pgSQL: the
+    planner of a custom plan passes over a field that the record lacks, the
+    executor or the open of a loop raises, a statement that reads no row does
+    not, and one that SPI analyses again takes the field's new type. A
+    statement that names no field has a list without hooks. The list of a
+    level, which trees for the executor read, gets only `paramCompile`, and
+    only in a function with a record.
+  * Not in scope: an assignment to a record or a field of one, `SELECT INTO` a
+    record, record arguments, a record with a default and a record as the result
+    of a scalar function (all `datum:record`).
   * A function whose tables are truncated and analysed before every call (a
     benchmark's reset) finds the plans of its statements stale at each call
     start, so no translation could see them valid. A call that finds only SQL
@@ -608,8 +647,8 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     function or privilege changed), not after every statement: a scan of the
     expressions after each SQL execution would be O(exprs) per statement.
   * Compiled SQL never runs under `debug_discard_caches`: every plan is stale
-    there, so the code translates nothing. The shadow estate under that setting
-    was tried by the spike only; `pj_sql_replan` is what the tests use.
+    there, so the code translates nothing. The stand-in estate under that
+    setting was tried by the spike only; `pj_sql_replan` is what the tests use.
   * Differences: a function replaced by code a statement runs stales the plan
     of a later expression of the call, which goes on with its tree where
     PL/pgSQL plans it again; a privilege lost in a statement is raised at

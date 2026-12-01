@@ -24,13 +24,16 @@
  *
  * 2) A plan that needs analysing again runs the parser hooks of PL/pgSQL,
  *    which read func->cur_estate.  Compiled code has none: the handler left
- *    whatever was there, NULL at top level.  A shadow estate stands in for it
- *    while SPI runs.  It has copies of the variables (copy_plpgsql_datums()),
- *    for a hook reads only what a datum is, not its value.
+ *    whatever was there, NULL at top level.  The stand-in of the level
+ *    (plllvm_pj_rc.c) takes its place while SPI runs: a hook reads what a
+ *    datum is, and the type that a field of a record has now.
  *
  * 3) A statement's parameter list holds the variables the statement names and
  *    "no such parameter" in every other slot, as plpgsql_param_fetch() answers.
- *    It has no hooks, so it can be serialized for a parallel worker.
+ *    It has no hooks, but for a statement that names a field of a record: that
+ *    list has those of plllvm_pj_list_hook() (plllvm_pj_rc.c), whose
+ *    paramFetch a copy for a portal or a parallel worker calls, as with a list
+ *    of PL/pgSQL.
  *
  * 4) SELECT INTO is exec_stmt_execsql() after the call: the number of rows,
  *    STRICT, the extra checks, FOUND, and the move of the first row into the
@@ -62,6 +65,7 @@
 #include "plpgsql.h"
 #include "storage/lmgr.h"
 #include "utils/builtins.h"
+#include "utils/expandedrecord.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
@@ -73,26 +77,8 @@
 #include "plllvm.h"
 #include "plllvm_pj.h"
 
-/* the estate the parser hooks of PL/pgSQL read, and the records in it */
-typedef struct PjShadow
-{
-	PLpgSQL_execstate *estate;
-	int			nrecs;
-	int		   *recs;			/* dno of each copy of a record */
-} PjShadow;
-
-/* what shadow_enter() puts aside */
-typedef struct PjShadowSave
-{
-	PLpgSQL_execstate *cur_estate;
-	MemoryContext datum_cxt;
-} PjShadowSave;
-
-static PjShadow *shadow_build(PLpgSQL_function *func, MemoryContext cxt);
-static void shadow_enter(PjShadow *shadow, PjLevel *lv,
-						 PLpgSQL_function *func, PjShadowSave *save);
-static void shadow_leave(PjShadow *shadow, PLpgSQL_function *func,
-						 PjShadowSave *save);
+static PLpgSQL_execstate *estate_enter(PjCtx *ctx, PLpgSQL_function *func);
+static void estate_leave(PLpgSQL_function *func, PLpgSQL_execstate *save);
 static void sql_connect(PjCtx *ctx);
 
 /* what the walk over the queries of a plan finds */
@@ -131,78 +117,25 @@ static void sql_move_row(PjCtx *ctx, PjSql *sql, PjSlot *slot,
 						 SPITupleTable *tuptab, int row);
 
 /*
- * The hooks of an analysis that an SPI call needs read cur_estate, and a
- * record they instantiate is made in its datum_context.  The shadow is put
- * there for the call, and taken out of it whatever happens, with what was
- * there (the estate of an interpreted frame of the same function, below,
- * that an error must not leave pointing at ours) and the records of the copy.
+ * The hooks of an analysis that an SPI call needs read cur_estate.  The
+ * stand-in of the level (plllvm_pj_rc.c) is put there for the call, and what
+ * was there is put back whatever happens: it may be the estate of an
+ * interpreted frame of the same function, below, which an error must not
+ * leave pointing at memory of ours.
  */
-static void
-shadow_enter(PjShadow *shadow, PjLevel *lv, PLpgSQL_function *func,
-			 PjShadowSave *save)
+static PLpgSQL_execstate *
+estate_enter(PjCtx *ctx, PLpgSQL_function *func)
 {
-	save->cur_estate = func->cur_estate;
-	save->datum_cxt = shadow->estate->datum_context;
-	func->cur_estate = shadow->estate;
-	shadow->estate->datum_context = lv->datum_cxt;
+	PLpgSQL_execstate *save = func->cur_estate;
+
+	func->cur_estate = plllvm_pj_estate(plllvm_pj_level(ctx), ctx->harvest);
+	return save;
 }
 
 static void
-shadow_leave(PjShadow *shadow, PLpgSQL_function *func, PjShadowSave *save)
+estate_leave(PLpgSQL_function *func, PLpgSQL_execstate *save)
 {
-	func->cur_estate = save->cur_estate;
-	shadow->estate->datum_context = save->datum_cxt;
-	for (int i = 0; i < shadow->nrecs; i++)
-		((PLpgSQL_rec *) shadow->estate->datums[shadow->recs[i]])->erh = NULL;
-}
-
-/*
- * The datums of a function as copy_plpgsql_datums() makes them for a call:
- * variables and records are copies, the rows and fields of a record are the
- * function's own.  The function's datums themselves must not be given out: a
- * hook that instantiates a record would write into them.
- */
-static PjShadow *
-shadow_build(PLpgSQL_function *func, MemoryContext cxt)
-{
-	MemoryContext oldcxt = MemoryContextSwitchTo(cxt);
-	PjShadow   *shadow = palloc0_object(PjShadow);
-	PLpgSQL_execstate *estate = palloc0_object(PLpgSQL_execstate);
-
-	estate->func = func;
-	estate->ndatums = func->ndatums;
-	estate->readonly_func = func->fn_readonly;
-	estate->datums = palloc_array(PLpgSQL_datum *, func->ndatums);
-	shadow->recs = palloc_array(int, func->ndatums);
-
-	for (int i = 0; i < func->ndatums; i++)
-	{
-		PLpgSQL_datum *in = func->datums[i];
-		PLpgSQL_datum *out;
-
-		switch (in->dtype)
-		{
-			case PLPGSQL_DTYPE_VAR:
-			case PLPGSQL_DTYPE_PROMISE:
-				out = palloc(sizeof(PLpgSQL_var));
-				memcpy(out, in, sizeof(PLpgSQL_var));
-				break;
-			case PLPGSQL_DTYPE_REC:
-				out = palloc(sizeof(PLpgSQL_rec));
-				memcpy(out, in, sizeof(PLpgSQL_rec));
-				((PLpgSQL_rec *) out)->erh = NULL;
-				shadow->recs[shadow->nrecs++] = i;
-				break;
-			default:
-				out = in;
-				break;
-		}
-		estate->datums[i] = out;
-	}
-
-	shadow->estate = estate;
-	MemoryContextSwitchTo(oldcxt);
-	return shadow;
+	func->cur_estate = save;
 }
 
 /*
@@ -690,21 +623,31 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 	}
 	if (pe->fors_stmt != NULL)
 	{
-		const char *reason;
-
 		/* a portal that writes runs its command at the first fetch */
 		if (facts.writes || sql_cmd_writes(psrc))
 			return "fors:writes";
-		reason = sql_into_admit(func, psrc, (PLpgSQL_row *) pe->fors_stmt->var);
-		if (reason != NULL)
-			return reason;
+
+		/* a record takes any row, as it is */
+		if (pe->fors_stmt->var->dtype == PLPGSQL_DTYPE_ROW)
+		{
+			const char *reason;
+
+			reason = sql_into_admit(func, psrc,
+									(PLpgSQL_row *) pe->fors_stmt->var);
+			if (reason != NULL)
+				return reason;
+		}
 	}
 
 	oldcxt = MemoryContextSwitchTo(h->cxt);
 	sql = palloc0_object(PjSql);
 	sql->expr = expr;
 	sql->kind = pe->sql_kind;
-	if ((stmt != NULL && stmt->into) || pe->fors_stmt != NULL)
+	sql->rec = -1;
+	if (pe->fors_stmt != NULL &&
+		pe->fors_stmt->var->dtype == PLPGSQL_DTYPE_REC)
+		sql->rec = pe->fors_stmt->var->dno;
+	else if ((stmt != NULL && stmt->into) || pe->fors_stmt != NULL)
 	{
 		PLpgSQL_row *row = stmt != NULL ? (PLpgSQL_row *) stmt->target :
 			(PLpgSQL_row *) pe->fors_stmt->var;
@@ -726,6 +669,11 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 		}
 	}
 	sql->paramnos = bms_copy(expr->paramnos);
+	for (int dno = -1; (dno = bms_next_member(sql->paramnos, dno)) >= 0;)
+	{
+		if (plllvm_pj_standin_datum(func->datums[dno]))
+			sql->has_standin = true;
+	}
 	sql->plansource = psrc;
 	sql->has_view = facts.has_view;
 
@@ -739,8 +687,6 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 		sql->volatility[i] = (char) list_nth_int(facts.volatility, i);
 	}
 	pe->sql = sql;
-	if (h->shadow == NULL)
-		h->shadow = shadow_build(func, h->cxt);
 	MemoryContextSwitchTo(oldcxt);
 
 	return NULL;
@@ -970,7 +916,8 @@ plllvm_pj_sql_finish(PjCtx *ctx)
 /*
  * The parameters of statement idx, for the compiled code to fill: the value
  * and the null flag of each variable the statement names.  Made once per level
- * and statement, since the same variables are named at every call.
+ * and statement, since the same variables are named at every call.  A field of
+ * a record has no value there: the list's hooks read it.
  */
 void *
 plllvm_pj_sql_params(PjCtx *ctx, int32 idx)
@@ -999,6 +946,8 @@ plllvm_pj_sql_params(PjCtx *ctx, int32 idx)
 			li->params[dno].ptype = h->ptypes[dno];
 			li->params[dno].pflags = PARAM_FLAG_CONST;
 		}
+		if (pe->sql->has_standin)
+			plllvm_pj_list_hook(li, plllvm_pj_estate(lv, h), pe->sql->expr);
 		MemoryContextSwitchTo(oldcxt);
 		slot->sql_params = li;
 	}
@@ -1019,8 +968,7 @@ plllvm_pj_sql(PjCtx *ctx, int32 idx)
 	PLpgSQL_expr *expr = sql->expr;
 	PLpgSQL_function *func = expr->func;
 	PjLevel    *lv = plllvm_pj_level(ctx);
-	PjShadow   *shadow = h->shadow;
-	PjShadowSave save;
+	PLpgSQL_execstate *save;
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ParamListInfo li = NULL;
 	long		tcount = 0;
@@ -1050,7 +998,7 @@ plllvm_pj_sql(PjCtx *ctx, int32 idx)
 	if (!bms_is_empty(sql->paramnos))
 		li = lv->slots[idx].sql_params;
 
-	shadow_enter(shadow, lv, func, &save);
+	save = estate_enter(ctx, func);
 	PG_TRY();
 	{
 		rc = SPI_execute_plan_with_paramlist(expr->plan, li, func->fn_readonly,
@@ -1058,7 +1006,7 @@ plllvm_pj_sql(PjCtx *ctx, int32 idx)
 	}
 	PG_FINALLY();
 	{
-		shadow_leave(shadow, func, &save);
+		estate_leave(func, save);
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);
@@ -1431,7 +1379,11 @@ fors_fetch(PjPortalState *ps, long count)
 static void
 fors_move(PjCtx *ctx, PjSql *sql, PjSlot *slot, PjPortalState *ps)
 {
-	if (ps->n > 0)
+	if (sql->rec >= 0)
+		plllvm_pj_rec_store(ctx, sql->rec,
+							ps->n > 0 ? ps->tuptab->vals[ps->i] : NULL,
+							ps->tuptab->tupdesc, &ps->prev_id);
+	else if (ps->n > 0)
 		sql_move_row(ctx, sql, slot, ps->tuptab, (int) ps->i);
 	else
 		sql_move_row(ctx, sql, slot, NULL, -1);
@@ -1464,8 +1416,7 @@ plllvm_pj_fors_open(PjCtx *ctx, int32 idx)
 	PLpgSQL_function *func = expr->func;
 	PjLevel    *lv = plllvm_pj_level(ctx);
 	PjSlot	   *slot = &lv->slots[idx];
-	PjShadow   *shadow = h->shadow;
-	PjShadowSave save;
+	PLpgSQL_execstate *save;
 	PjPortalState *ps;
 	MemoryContext oldcxt = CurrentMemoryContext;
 	ParamListInfo li = NULL;
@@ -1494,9 +1445,11 @@ plllvm_pj_fors_open(PjCtx *ctx, int32 idx)
 	}
 	ps = slot->portal;
 	ps->tuptab = NULL;
+	/* as exec_for_query(): the first row of an execution makes the record */
+	ps->prev_id = INVALID_TUPLEDESC_IDENTIFIER;
 
 	/* only the open can analyse the query again */
-	shadow_enter(shadow, lv, func, &save);
+	save = estate_enter(ctx, func);
 	PG_TRY();
 	{
 		portal = SPI_cursor_open_with_paramlist(NULL, expr->plan, li,
@@ -1504,7 +1457,7 @@ plllvm_pj_fors_open(PjCtx *ctx, int32 idx)
 	}
 	PG_FINALLY();
 	{
-		shadow_leave(shadow, func, &save);
+		estate_leave(func, save);
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);

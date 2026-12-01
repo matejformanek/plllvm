@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Fail when a function of PostgreSQL that plllvm re-implements has changed.
+"""Fail when a function of PostgreSQL that plllvm re-implements or depends on
+has changed.
 
 plpgsql_jit cannot call the static functions of pl_exec.c, so some of what
-they do is written again in src/ (the list is in tools/pl-drift.txt, and
-each source file that does this says so).  Nothing but this check notices
-when a newer PostgreSQL changes one of them: the copy still compiles.
+they do is written again in src/, and some it calls through the pointers that
+PL/pgSQL gives a plugin, on an execution state of its own (the list is in
+tools/pl-drift.txt, and each source file that does this says so).  Nothing but
+this check notices when a newer PostgreSQL changes one of them: the code still
+compiles.
 
 tools/pl-drift.txt has one row per function: the file, relative to the
 PostgreSQL source tree, the function and the first 16 hex digits of the
@@ -13,7 +16,8 @@ the line before "name(" in column 0, to the first "}" in column 0, each line
 ended by a newline.  A row, with "#", may end with a comment.
 
 On a failure: read the changed function against what src/ takes from it,
-adapt the copy, and put the new hash in the same commit.
+adapt the copy or check which fields of the state a called one now reads, and
+put the new hash in the same commit.
 
 A script of the standard library, run by make pl-drift.
 

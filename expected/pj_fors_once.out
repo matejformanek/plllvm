@@ -13,7 +13,7 @@ EXCEPTION WHEN others THEN RETURN SQLSTATE || ' ' || SQLERRM; END $$;
 CREATE TABLE pfo_one (k int);
 INSERT INTO pfo_one VALUES (1);
 ANALYZE pfo_one;
--- the shadow estate: the open of the portal analyses the query again, and
+-- the stand-in estate: the open of the portal analyses the query again, and
 -- reads the variables through the hooks of PL/pgSQL (pj_sql_replan does it at
 -- every open, and resets every plan, so the function has no expression of
 -- its own that would miss)
@@ -47,6 +47,39 @@ SELECT pj_delta(4, 0, NULL, 0, 0, NULL, 76, 0);
  
 (1 row)
 
+RESET plllvm.debug_inject;
+-- records: the analysis again types each field from the record that the loop
+-- has just filled, also at the open of a nested loop
+CREATE FUNCTION pfo_rec(n int) RETURNS text LANGUAGE plpgsql_jit AS $$
+DECLARE r record; x record; c int; s text := '';
+BEGIN
+  FOR r IN SELECT g AS a, 'r' || g AS b FROM generate_series(1, n) g LOOP
+    SELECT count(*)::int INTO c FROM pfo_one WHERE k <= r.a AND tag <> r.b;
+    FOR x IN SELECT r.b || c AS b FROM pfo_one LOOP s := s || x.b; END LOOP;
+  END LOOP;
+  RETURN s;
+END $$;
+SELECT pfo_rec(3), pfo_rec(3), pfo_rec(3);
+  pfo_rec  |  pfo_rec  |  pfo_rec  
+-----------+-----------+-----------
+ r11r21r31 | r11r21r31 | r11r21r31
+(1 row)
+
+SET plllvm.debug_inject = pj_sql_replan;
+SELECT pj_mark() \gset
+SELECT pfo_rec(11);
+               pfo_rec               
+-------------------------------------
+ r11r21r31r41r51r61r71r81r91r101r111
+(1 row)
+
+SELECT pj_delta(1, 0, NULL, 0, 0, NULL, 23);
+ pj_delta 
+----------
+ 
+(1 row)
+
+SELECT pj_expect('pfo_rec(integer)', 'compiled') \gset
 RESET plllvm.debug_inject;
 -- a privilege lost inside the query: the next fetch, whether the open's or a
 -- later batch's, finds it and raises 42501 at once, as for a statement (see

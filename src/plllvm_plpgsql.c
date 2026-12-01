@@ -53,6 +53,7 @@
 #include "plllvm_expr.h"
 #include "plllvm_ir.h"
 #include "plllvm_jit.h"
+#include "plllvm_pj.h"
 
 /* plpgsql_param_compile chooses one of six paramfuncs */
 #define MAX_PARAMFUNCS	6
@@ -66,8 +67,12 @@ static PLpgSQL_plugin *prev_plugin = NULL;
 /* the slot owner at the last func_setup that reached us */
 static PLpgSQL_plugin *seen_owner = NULL;
 
-/* plpgsql_param_compile and plpgsql_param_eval_var, both static */
+/*
+ * plpgsql_param_compile, plpgsql_param_fetch and plpgsql_param_eval_var, all
+ * static
+ */
 static ParamCompileHook orig_compile = NULL;
+static ParamFetchHook orig_fetch = NULL;
 static ExecEvalSubroutine eval_var = NULL;
 static bool paramfunc_conflict = false; /* true, when a second paramfunc was
 										 * seen for eval_var */
@@ -221,16 +226,53 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 			prev_plugin->func_setup(estate, func);
 	}
 
+	/*
+	 * The first hook we see is PL/pgSQL's.  plpgsql_jit calls it too,
+	 * whatever plllvm.expr_jit says.
+	 */
+	if (orig_compile == NULL && params->paramCompile != param_compile)
+	{
+		orig_compile = params->paramCompile;
+		orig_fetch = params->paramFetch;
+	}
+
 	/* a worker gets its own ExprStates, for one query */
 	if (!plllvm_expr_jit || paramfunc_conflict || IsParallelWorker())
 		return;
 
-	/* the first hook we see is PL/pgSQL's; leave any other alone */
-	if (orig_compile == NULL && params->paramCompile != param_compile)
-		orig_compile = params->paramCompile;
+	/* leave any other hook alone */
 	if (params->paramCompile != NULL &&
 		params->paramCompile == orig_compile)
 		params->paramCompile = param_compile;
+}
+
+/*
+ * For plpgsql_jit (plllvm_pj_rc.c): our plugin struct, in which PL/pgSQL
+ * stores its functions at the setup of every execution, and its paramCompile
+ * and paramFetch.  Compiled code runs only while we are alone in the slot
+ * (plllvm_plpgsql_foreign_plugin()) and after an interpreted call of its
+ * function, so all three are there.
+ */
+PLpgSQL_plugin *
+plllvm_pj_plugin(void)
+{
+	return &plugin;
+}
+
+ParamCompileHook
+plllvm_pj_stock_compile(void)
+{
+	if (orig_compile == NULL)
+		elog(ERROR, "plpgsql_jit: no paramCompile of PL/pgSQL");
+	return orig_compile;
+}
+
+ParamFetchHook
+plllvm_pj_stock_fetch(void)
+{
+	if (orig_fetch == NULL)
+		elog(ERROR, "plpgsql_jit: no paramFetch of PL/pgSQL");
+	return orig_fetch;
 }
 
 /*
