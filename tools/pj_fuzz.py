@@ -99,7 +99,7 @@ a difference.  The run fails if fewer than --floor-dml of the programs ran a
 statement that writes through SPI in compiled code.
 --mode fors writes the programs of sql with FOR loops over a query: scalar
 targets and a record, whose fields the body reads in expressions and
-statements, row counts around the batches of 10 and 50, a query that raises
+statements and in some programs assigns, row counts around the batches of 10 and 50, a query that raises
 at a row, labelled EXIT and CONTINUE across loops, RETURN in a body, statements
 of the body, and FOR UPDATE.  The run fails if fewer than --floor-fors of the
 programs with such a loop, or --floor-fors-rec of those with a loop into a
@@ -2362,6 +2362,9 @@ class SqlGen:
                 body = body.replace(a, b)
             # the other statements read the loop variables, as with scalars
             body = "i := rc.i; tx := rc.tx; " + body
+            # in every other one, assignments to the fields
+            if self.nrec % 2:
+                body = "rc.i := rc.i * 1; rc.tx := rc.tx || 'w'; " + body
             if not raising:
                 after += " r := r || coalesce(rc.tx, '-') || coalesce(rc::text, '-');"
                 if not self.pure:
