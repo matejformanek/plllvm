@@ -118,9 +118,12 @@ DELETE and TRUNCATE of several rows, the table printed after each.  A fifth of
 the programs have integer expressions only, without SQL and messages, with a
 branch that no call has planned, so that their code gives calls back.  The run
 fails if fewer than --floor-trig of the programs ran compiled, if none
-deopted, or if more than --ceil-waiting of those with no raising divisor end
-waiting.  One program with SQL in five keeps such a divisor, which leaves what
-follows it unplanned and so the function waiting; they are counted apart.
+deopted, or if more than --ceil-waiting of the flat ones end waiting.  A flat
+program has no IF of the statements of sql and no divisor that raises, so that
+the last warm-up runs, and plans, every arm its event does not exclude; the
+others (an IF on found, nested or repeated conditions, a divisor kept) may
+leave an arm unplanned and the function waiting, and are counted apart.  The
+run fails too if fewer than --floor-flat of the programs are flat.
 --mode row writes functions with OUT parameters (one, several, INOUT) and
 with a composite result: RETURN ROW(...), a cast to the row type of a table,
 a call of a function that returns it, NULL, RECORD, and the row type of a table
@@ -153,7 +156,7 @@ Usage: pj_fuzz.py --psql <psql> --host <dir> --port <port> [--n N] [--start I]
                   [--floor-elem 0.9] [--floor-sql 0.4] [--floor-into 0.3]
                   [--floor-dml 0.25] [--floor-fors 0.4] [--floor-fors-pure 0.4]
                   [--floor-fors-rec 0.4] [--floor-row 0.6] [--floor-recover 0.9]
-                  [--floor-trig 0.6] [--ceil-waiting 0.02]
+                  [--floor-trig 0.6] [--ceil-waiting 0.02] [--floor-flat 0.5]
 """
 import argparse
 import os
@@ -2161,6 +2164,7 @@ class SqlGen:
         self.labels = []            # of the loops around the statement
         self.nfors = 0
         self.nrec = 0               # of the loops, those into the record rc
+        self.flat = False           # no IF: every statement runs at every call
 
     def collect(self):
         return " r := r || found::text || coalesce(tx, '-') || coalesce(ix::text, '-') || coalesce(big::text, '-');"
@@ -2388,6 +2392,8 @@ class SqlGen:
             body = " ".join(self.stmt(d - 1, True) for _ in range(r.randint(1, 3)))
             return "FOR i IN 1..least(n, 5) LOOP %s END LOOP;" % body
         then = " ".join(self.stmt(d - 1, loop) for _ in range(r.randint(1, 2)))
+        if self.flat:
+            return then
         els = ""
         if r.random() < 0.4:
             els = " ELSE " + " ".join(self.stmt(d - 1, loop) for _ in range(r.randint(1, 2)))
@@ -2680,6 +2686,11 @@ class TrigProgram(SqlProgram):
         # no SQL and no message: the code may give a call back, at a branch that
         # no call has planned
         self.plain = r.random() < 0.2
+        # no IF of SqlGen and no raising divisor: each statement runs at every
+        # call of the warm-up, so the last one plans every arm that its event
+        # does not exclude.  Drawn apart, so that the other programs stay what
+        # they were.
+        self.flat = not self.plain and random.Random(seed + ":flat").random() < 0.75
         if self.plain:
             self.body = [self.pstmt() for _ in range(r.randint(2, 4))]
             self.body.append("IF n = %d THEN IF OLD.k > 0 THEN RETURN NULL; END IF; "
@@ -2687,6 +2698,7 @@ class TrigProgram(SqlProgram):
             self.steps = self.make_steps()
             return
         g = SqlGen(r, self.into, False, False)
+        g.flat = self.flat
         body = [g.stmt(2, False) for _ in range(r.randint(1, 3))]
         body += [self.tstmt() for _ in range(r.randint(2, 4))]
         rare = g.select_into(False) + g.collect() if self.into else \
@@ -2694,7 +2706,7 @@ class TrigProgram(SqlProgram):
         body.insert(r.randint(0, len(body)), "IF n = %d THEN %s END IF;" % (SQL_RARE, rare))
         # a statement that always raises keeps what follows it unplanned, so
         # most programs divide by what is never zero
-        keep = r.random() >= 0.8
+        keep = r.random() >= 0.8 and not self.flat
         for a, b in (("(i - 4)", "(i + 4)"), ("(n - 4)", "(n + 4)"),
                      ("1 / n ", "1 / (n + 1) ")):
             if keep:
@@ -2843,10 +2855,11 @@ def main_trig(args):
             tally["compiled"] += int(st[2]) > 0
             tally["deopts"] += int(st[4])
             tally["waiting"] += st[6] == "waiting"
-            tally["raising-waiting"] += st[6] == "waiting" and prog.raising
+            tally["flat-waiting"] += st[6] == "waiting" and prog.flat
             tally["declined"] += st[0] == "declined"
             tally["ends-compiled"] += st[6] == "compiled"
         tally["raising"] += prog.raising
+        tally["flat"] += prog.flat
         if args.v or verdict != "equal":
             print("seed %s: %s%s" % (seed, verdict, "" if step is None else " at step %d" % step))
         if verdict in ("MISMATCH", "PERMISSIVE"):
@@ -2859,8 +2872,7 @@ def main_trig(args):
                          % (verdict, step, seed, args.opt_level, script(prog, "plpgsql"),
                             script(prog, "plpgsql_jit", True), a, b))
             print("  program and outputs: %s" % f)
-    other = args.n - tally["raising"]
-    waiting = tally["waiting"] - tally["raising-waiting"]
+    flat, flat_waiting = tally["flat"], tally["flat-waiting"]
     print("pj_fuzz trig: seed=%d programs=%d opt_level=%s equal=%d permissive=%d mismatch=%d "
           "compiled=%d (%.1f%%) ends compiled=%d, deopts=%d, waiting=%d (%.1f%%), declined=%d"
           % (args.seed, args.n, args.opt_level, tally["equal"], tally["PERMISSIVE"],
@@ -2874,12 +2886,17 @@ def main_trig(args):
     if args.n >= 50 and not tally["deopts"]:
         print("pj_fuzz: no trigger program deopted")
         failed = True
-    print("  programs that keep a raising divisor: %d, ending waiting: %d; the others: "
-          "%d, ending waiting: %d (%.1f%%)"
-          % (tally["raising"], tally["raising-waiting"], other, waiting,
-             100.0 * waiting / max(other, 1)))
-    if waiting > args.ceil_waiting * other:
-        print("pj_fuzz: trigger programs without a raising divisor that end waiting "
+    print("  programs whose every arm runs: %d (%.1f%%), ending waiting: %d (%.1f%%); "
+          "the others: %d (of them %d keep a raising divisor), ending waiting: %d"
+          % (flat, 100.0 * flat / max(args.n, 1), flat_waiting,
+             100.0 * flat_waiting / max(flat, 1), args.n - flat, tally["raising"],
+             tally["waiting"] - flat_waiting))
+    if flat < args.floor_flat * args.n:
+        print("pj_fuzz: trigger programs whose every arm runs below the floor of %.0f%%"
+              % (100 * args.floor_flat))
+        failed = True
+    if flat_waiting > args.ceil_waiting * flat:
+        print("pj_fuzz: trigger programs whose every arm runs that end waiting "
               "above the ceiling of %.0f%%" % (100 * args.ceil_waiting))
         failed = True
     return 1 if failed else 0
@@ -3359,6 +3376,7 @@ def main():
     ap.add_argument("--floor-recover", type=float, default=0.9, dest="floor_recover")
     ap.add_argument("--floor-trig", type=float, default=0.6, dest="floor_trig")
     ap.add_argument("--ceil-waiting", type=float, default=0.02, dest="ceil_waiting")
+    ap.add_argument("--floor-flat", type=float, default=0.5, dest="floor_flat")
     ap.add_argument("--debug-inject", dest="debug_inject", default=None,
                     help="value of plllvm.debug_inject for the sessions")
     ap.add_argument("-v", action="store_true")
