@@ -198,3 +198,48 @@ COMMIT;
 SELECT pt_try('INSERT INTO pw_g VALUES (10)');
 SELECT pt_try('INSERT INTO pw_g VALUES (9)');
 SELECT pj_expect('pw_chg()', 'compiled') \gset
+
+\set ECHO none
+-- a cast that may run a user's code (a domain's check, a cast of a user's, the
+-- input of an array of a domain) is not run by code that may give the call
+-- back: the call goes to the interpreter before it, which runs it once, and
+-- the function is translated again without restarts.  The first row after the
+-- change takes no deopt point of its own.  A cast of the system's (b) is run by
+-- the code, which stays restartable.  ALTER FUNCTION makes the entry new.
+CREATE TABLE pw_log (v text);
+CREATE FUNCTION pw_chk(v text) RETURNS bool LANGUAGE plpgsql AS
+$$ BEGIN RAISE NOTICE 'check %', v; INSERT INTO pw_log VALUES (v); RETURN true; END $$;
+CREATE DOMAIN pw_dt AS text CHECK (pw_chk(VALUE));
+CREATE TYPE pw_e AS ENUM ('lo', 'hi');
+CREATE FUNCTION pw_to_e(v text) RETURNS pw_e LANGUAGE plpgsql AS
+$$ BEGIN PERFORM pw_chk('cast ' || v); RETURN 'hi'::pw_e; END $$;
+CREATE CAST (text AS pw_e) WITH FUNCTION pw_to_e(text) AS ASSIGNMENT;
+CREATE TABLE pw_u (id int, t text, v text, b int8);
+CREATE FUNCTION pw_user() RETURNS trigger LANGUAGE :pj_lang AS $$
+BEGIN
+  NEW.v := NEW.t;
+  NEW.b := NEW.id;
+  IF NEW.id = 100 THEN NEW.id := NEW.id + 1; END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER t_user BEFORE INSERT ON pw_u FOR EACH ROW EXECUTE FUNCTION pw_user();
+CREATE FUNCTION pw_round(ty text, cost int) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE format('ALTER FUNCTION pw_user() COST %s', cost);
+  DELETE FROM pw_u;
+  DELETE FROM pw_log;
+  INSERT INTO pw_u (id, t) SELECT g, '{' || g || '}' FROM generate_series(1, 3) g;
+  PERFORM pj_variant('pw_user()', false, true);
+  EXECUTE format('ALTER TABLE pw_u ALTER COLUMN v TYPE %s USING v::%1$s', ty);
+  INSERT INTO pw_u (id, t) VALUES (5, '{5}');
+  INSERT INTO pw_u (id, t) VALUES (100, '{100}');
+  INSERT INTO pw_u (id, t) SELECT g, '{' || g || '}' FROM generate_series(6, 8) g;
+  PERFORM pj_expect('pw_user()', 'compiled');
+  PERFORM pj_variant('pw_user()', false, false);
+  ALTER TABLE pw_u ALTER COLUMN v TYPE text;
+  RETURN pw_dump('pw_u') || ' / ' || pw_dump('pw_log');
+END $$;
+\set ECHO all
+SELECT pw_round('pw_dt', 101);
+SELECT pw_round('pw_e', 102);
+SELECT pw_round('pw_dt[]', 103);

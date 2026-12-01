@@ -94,3 +94,39 @@ SELECT pt_try('INSERT INTO pw_g VALUES (9)');
 23514 value for domain pw_low violates check constraint "pw_low_check" / PL/pgSQL function pw_chg() line 3 at assignment / SQL statement "INSERT INTO pw_g VALUES (9)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
 
 SELECT pj_expect('pw_chg()', 'compiled') \gset
+\set ECHO none
+SELECT pw_round('pw_dt', 101);
+NOTICE:  check {1}
+NOTICE:  check {2}
+NOTICE:  check {3}
+NOTICE:  check <NULL>
+NOTICE:  check {5}
+NOTICE:  check <NULL>
+NOTICE:  check {100}
+NOTICE:  check <NULL>
+NOTICE:  check {6}
+NOTICE:  check <NULL>
+NOTICE:  check {7}
+NOTICE:  check <NULL>
+NOTICE:  check {8}
+(1,{1},{1},1) (101,{100},{100},100) (2,{2},{2},2) (3,{3},{3},3) (5,{5},{5},5) (6,{6},{6},6) (7,{7},{7},7) (8,{8},{8},8) / () () () () () ({100}) ({1}) ({2}) ({3}) ({5}) ({6}) ({7}) ({8})
+SELECT pw_round('pw_e', 102);
+NOTICE:  check cast {1}
+NOTICE:  check cast {2}
+NOTICE:  check cast {3}
+NOTICE:  check cast {5}
+NOTICE:  check cast {100}
+NOTICE:  check cast {6}
+NOTICE:  check cast {7}
+NOTICE:  check cast {8}
+(1,{1},hi,1) (101,{100},hi,100) (2,{2},hi,2) (3,{3},hi,3) (5,{5},hi,5) (6,{6},hi,6) (7,{7},hi,7) (8,{8},hi,8) / ("cast {100}") ("cast {1}") ("cast {2}") ("cast {3}") ("cast {5}") ("cast {6}") ("cast {7}") ("cast {8}")
+SELECT pw_round('pw_dt[]', 103);
+NOTICE:  check 1
+NOTICE:  check 2
+NOTICE:  check 3
+NOTICE:  check 5
+NOTICE:  check 100
+NOTICE:  check 6
+NOTICE:  check 7
+NOTICE:  check 8
+(1,{1},{1},1) (101,{100},{100},100) (2,{2},{2},2) (3,{3},{3},3) (5,{5},{5},5) (6,{6},{6},6) (7,{7},{7},7) (8,{8},{8},8) / (1) (100) (2) (3) (5) (6) (7) (8)

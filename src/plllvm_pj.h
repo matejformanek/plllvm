@@ -113,6 +113,8 @@ typedef struct PjCtx
 	struct PjCtx *outer;		/* the frame of the same entry below */
 	int32		fors_open;		/* portals of a FOR over a query not closed
 								 * yet */
+	bool		no_restart;		/* a conversion that runs user code gave the
+								 * call back: no variant restarts again */
 } PjCtx;
 
 typedef Datum (*PjCode) (FunctionCallInfo fcinfo, PjCtx *ctx);
@@ -182,6 +184,8 @@ typedef struct PjCast
 {
 	CachedExpression *cexpr;
 	uint64		gen;			/* changes with cexpr */
+	bool		user;			/* it may run code of a user's: a function, a
+								 * domain's constraints, the input of a type */
 } PjCast;
 
 typedef enum PjPath
@@ -384,6 +388,7 @@ typedef struct PjHarvest
 	int			npos;
 	int			nbase;			/* then one per expression */
 	bool		has_notice;		/* as in PjScope */
+	bool		no_restart;		/* as in PjCtx, of a call before */
 	const char *soft_miss;		/* path of the last guard miss that is no
 								 * reason to translate again: a plan to be
 								 * made again, a table that is locked */
@@ -428,6 +433,8 @@ extern void plllvm_pj_fors_close(PjCtx *ctx, int32 idx);
 extern Datum plllvm_pj_convert(PjCtx *ctx, Datum value, bool *isnull,
 							   Oid srctype, int32 srctypmod,
 							   Oid dsttype, int32 dsttypmod);
+extern bool plllvm_pj_convert_user(Oid srctype, int32 srctypmod,
+								   Oid dsttype, int32 dsttypmod);
 
 /* plllvm_pj_boxed.c */
 extern PjLevel *plllvm_pj_level(PjCtx *ctx);

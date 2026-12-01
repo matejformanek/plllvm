@@ -289,8 +289,13 @@ plllvm_pj_rec_init(PjCtx *ctx, int32 dno)
  * cast as get_cast_hashentry() does, domain checks included), and the
  * assignment then has a value of the type of the field.  The field is looked
  * up by the evaluation of its datum, which raises where the record has none.
+ *
+ * A cast that may run a user's code (a domain whose column type changed after
+ * the translation) is not run by code that may still give the call back: a
+ * restart would run it again.  The call goes to the interpreter before it,
+ * the answer 1, and the function is translated again without restarts.
  */
-void
+int32
 plllvm_pj_rec_setfield(PjCtx *ctx, int32 dno, Datum value, bool isnull,
 					   Oid vtype, int32 vtypmod)
 {
@@ -303,10 +308,17 @@ plllvm_pj_rec_setfield(PjCtx *ctx, int32 dno, Datum value, bool isnull,
 
 	plllvm_pj_plugin()->eval_datum(lv->estate, field, &ftype, &ftypmod, &old,
 								   &oldnull);
+	if (ctx->variant->restartable &&
+		plllvm_pj_convert_user(vtype, vtypmod, ftype, ftypmod))
+	{
+		ctx->no_restart = true;
+		return 1;
+	}
 	value = plllvm_pj_convert(ctx, value, &isnull, vtype, vtypmod, ftype,
 							  ftypmod);
 	plllvm_pj_plugin()->assign_value(lv->estate, field, value, isnull, ftype,
 									 ftypmod);
+	return 0;
 }
 
 /*

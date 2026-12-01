@@ -1341,13 +1341,16 @@ plllvm_pj_convert(PjCtx *ctx, Datum value, bool *isnull, Oid srctype,
 	ExprState  *state;
 	ExprContext *econtext = plllvm_pj_level(ctx)->econtext;
 	MemoryContext oldcxt;
+	PjCast	   *cast;
 
 	if (srctype == dsttype && (dsttypmod == -1 || srctypmod == dsttypmod))
 		return value;
 
-	plllvm_pj_cast_get(srctype, srctypmod, dsttype, dsttypmod, &tree);
+	cast = plllvm_pj_cast_get(srctype, srctypmod, dsttype, dsttypmod, &tree);
 	if (tree == NULL)
 		return value;
+	/* a user's code runs only where no deopt can follow */
+	Assert(!cast->user || ctx->evaluated || !ctx->variant->restartable);
 
 	oldcxt = MemoryContextSwitchTo(econtext->ecxt_per_tuple_memory);
 	state = ExecInitExpr(tree, NULL);
@@ -1357,6 +1360,19 @@ plllvm_pj_convert(PjCtx *ctx, Datum value, bool *isnull, Oid srctype,
 	MemoryContextSwitchTo(oldcxt);
 
 	return value;
+}
+
+/* whether plllvm_pj_convert() of the type pair may run a user's code */
+bool
+plllvm_pj_convert_user(Oid srctype, int32 srctypmod, Oid dsttype,
+					   int32 dsttypmod)
+{
+	Expr	   *tree;
+
+	if (srctype == dsttype && (dsttypmod == -1 || srctypmod == dsttypmod))
+		return false;
+	return plllvm_pj_cast_get(srctype, srctypmod, dsttype, dsttypmod,
+							  &tree)->user;
 }
 
 

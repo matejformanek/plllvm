@@ -175,8 +175,8 @@ extern void plllvm_pj_fors_close(struct PjCtx *ctx, int32 idx);
  */
 extern Datum plllvm_pj_datum(struct PjCtx *ctx, int32 dno, Oid expected);
 extern void plllvm_pj_rec_init(struct PjCtx *ctx, int32 dno);
-extern void plllvm_pj_rec_setfield(struct PjCtx *ctx, int32 dno, Datum value,
-								   bool isnull, Oid vtype, int32 vtypmod);
+extern int32 plllvm_pj_rec_setfield(struct PjCtx *ctx, int32 dno, Datum value,
+									bool isnull, Oid vtype, int32 vtypmod);
 
 /* the entry and the exit of a trigger function, and its end without RETURN */
 extern void plllvm_pj_trig_enter(struct PjCtx *ctx, FunctionCallInfo fcinfo);

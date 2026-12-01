@@ -129,6 +129,7 @@ typedef struct PjEmit
 	PjHarvest  *h;
 	bool		nopos;
 	bool		all_boxed;		/* pj_codegen = boxed */
+	bool		restartable;	/* as the variant's */
 	bool		in_return;		/* emitting the value of a RETURN */
 	bool		open;			/* the current block has no terminator yet */
 	bool		poll_pending;	/* poll after the next position store */
@@ -219,6 +220,7 @@ static const char *case_view(PLpgSQL_function *func, PjHarvest *h,
 							 const PjExpr *pe);
 static bool case_param_walker(Node *node, Bitmapset **found);
 static bool byref_type(Oid typid);
+static bool user_walker(Node *node, void *context);
 static Param *rw_param(PLpgSQL_expr *expr, Expr *tree, int paramid);
 static bool fold_array_ok(PjExpr *pe);
 static Const *fold_array_in(PjExpr *pe);
@@ -2329,6 +2331,7 @@ plllvm_pj_cast_get(Oid srctype, int32 srctypmod, Oid dsttype, int32 dsttypmod,
 			FreeCachedExpression(entry->cast.cexpr);
 		entry->cast.cexpr = cexpr;
 		entry->cast.gen++;
+		entry->cast.user = user_walker((Node *) cexpr->expr, NULL);
 	}
 
 	*tree = (Expr *) entry->cast.cexpr->expr;
@@ -2344,6 +2347,31 @@ funcs_callback(Oid funcid, void *context)
 {
 	*(List **) context = list_append_unique_oid(*(List **) context, funcid);
 	return false;
+}
+
+static bool
+user_callback(Oid funcid, void *context)
+{
+	return funcid >= FirstNormalObjectId;
+}
+
+/*
+ * Whether a cast may run a user's code: a function of a user, the
+ * constraints of a domain, or the input of a type that is not a built-in one
+ * (that of an array or a record runs the input of its elements or columns, a
+ * domain's among them)
+ */
+static bool
+user_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, CoerceToDomain) ||
+		check_functions_in_node(node, user_callback, NULL) ||
+		(IsA(node, CoerceViaIO) &&
+		 !byref_type(((CoerceViaIO *) node)->resulttype)))
+		return true;
+	return expression_tree_walker(node, user_walker, context);
 }
 
 /*
@@ -2517,8 +2545,9 @@ plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v,
 	 * whatever it is), so code that runs them has no deopt point.  A SQL
 	 * statement runs the executor, and whatever it calls.
 	 */
-	if ((has_boxed || has_calls || has_sql || h->has_notice) &&
-		live_unplanned > 0)
+	em.restartable = !has_boxed && !has_calls && !has_sql && !h->has_notice &&
+		!h->no_restart;
+	if (!em.restartable && live_unplanned > 0)
 		return PJ_EMIT_WAITING;
 
 	plllvm_jit_session_ensure();
@@ -2666,7 +2695,7 @@ plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v,
 	v->code = (PjCode) result.mod->addr;
 	v->native = has_compiled;
 	v->boxed = has_boxed;
-	v->restartable = !has_boxed && !has_calls && !has_sql && !h->has_notice;
+	v->restartable = em.restartable;
 	return PJ_EMIT_OK;
 }
 
@@ -2830,13 +2859,15 @@ emit_assign(PjEmit *em, PLpgSQL_stmt_assign *stmt)
 /*
  * The next expression into a field of a record: the value, then the helper,
  * which casts it to the type of the field and stores it.  An error of that
- * names the statement, not the expression.
+ * names the statement, not the expression.  In code that may restart, the
+ * helper may give the call back instead, to the interpreter at the statement.
  */
 static void
 emit_assign_field(PjEmit *em, PLpgSQL_stmt_assign *stmt)
 {
 	const char *datum;
 	const char *isnull;
+	const char *left;
 	PjExpr	   *pe;
 
 	em->hold_reset = true;
@@ -2850,10 +2881,25 @@ emit_assign_field(PjEmit *em, PLpgSQL_stmt_assign *stmt)
 	if (em->cur != pe->pos)
 		set_pos(em, pe->pos);
 	plllvm_ir_declare(em->ir,
-					  "declare void @plllvm_pj_rec_setfield(ptr, i32, i64, i1, i32, i32)");
+					  "declare i32 @plllvm_pj_rec_setfield(ptr, i32, i64, i1, i32, i32)");
+	left = plllvm_ir_tmp(em->ir);
 	plllvm_ir_emit(em->ir,
-				   "call void @plllvm_pj_rec_setfield(ptr %%ctx, i32 %d, i64 %s, i1 %s, i32 %u, i32 %d)",
-				   stmt->varno, datum, isnull, pe->type, pe->typmod);
+				   "%s = call i32 @plllvm_pj_rec_setfield(ptr %%ctx, i32 %d, i64 %s, i1 %s, i32 %u, i32 %d)",
+				   left, stmt->varno, datum, isnull, pe->type, pe->typmod);
+	if (em->restartable)
+	{
+		const char *gave = plllvm_ir_tmp(em->ir);
+		const char *back = plllvm_ir_label(em->ir);
+		const char *on = plllvm_ir_label(em->ir);
+
+		plllvm_ir_emit(em->ir, "%s = icmp ne i32 %s, 0", gave, left);
+		branch_if(em, gave, back, on);
+		begin_block(em, back);
+		plllvm_ir_emit(em->ir, "store i32 %d, ptr %s", em->next_expr,
+					   field_ptr(em->ir, "%ctx", offsetof(PjCtx, deopt)));
+		plllvm_ir_emit(em->ir, "ret i64 0");
+		begin_block(em, on);
+	}
 	held_reset(em);
 }
 

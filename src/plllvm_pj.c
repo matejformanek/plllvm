@@ -144,6 +144,7 @@ typedef struct PjEntry
 	int64		since_translation;	/* compiled calls since the last
 									 * translation */
 	int			deopt_expr;		/* expression of the last deopt, or -1 */
+	bool		no_restart;		/* see PjCtx */
 	TransactionId fn_xmin;		/* only for an Assert */
 	ItemPointerData fn_tid;
 	PjEventFold *folds;			/* in fn_cxt, see entry_fold() */
@@ -897,6 +898,7 @@ build_run(PjBuild *b)
 		b->reason = plllvm_pj_harvest(b->func, b->scope, b->harvest);
 		if (b->reason != NULL)
 			return;
+		b->harvest->no_restart = b->e->no_restart;
 
 		b->variant = MemoryContextAllocZero(cxt, sizeof(PjVariant));
 		b->variant->opt_level = plllvm_pj_opt_level;
@@ -1306,6 +1308,7 @@ run(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e, PjVariant *v)
 		e->deopts++;
 		e->last_path = "deopt";
 		e->deopt_expr = ctx.deopt - 1;
+		e->no_restart |= ctx.no_restart;
 		e->state = PJ_SEEN;
 		e->calls++;
 		activation_end(func, e, entry_cxt);

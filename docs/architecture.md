@@ -530,6 +530,10 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     the type of the field by `plllvm_pj_rec_setfield()` (domain checks
     included, since the cast is the one PL/pgSQL builds) and stored by
     `exec_assign_value()`, whose copy of it makes the value the record's own.
+    A cast that may run a user's code (a domain, a cast or type input of a
+    user's, after a column changed its type) is not run by code that may still
+    deopt: the helper gives the call back before it, and the entry is
+    translated from then on without restarts (`PjCtx.no_restart`).
     A record of a named type and a system column decline.
   * Not in scope: an assignment to a record as a whole, `SELECT INTO` a
     record, record arguments, a record with a default and a record as the result
