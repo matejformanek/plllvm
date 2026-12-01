@@ -42,6 +42,14 @@ src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_generic 5bdf37a23c44e5f4  # its 
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_generic_ro e9766a7d5d8eebd6
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_fetch 64b0e540c9122cd3  # a field of a statement that is planned or copied
 
+# trigger functions (src/plllvm_pj_rc.c, src/plllvm_pj.c): the entry, the end
+# of the body and the exit are written again; the rest is relied on
+src/pl/plpgsql/src/pl_exec.c plpgsql_exec_trigger 4b769cf907472765  # the entry, 2F005 and the exit, written again
+src/pl/plpgsql/src/pl_exec.c plpgsql_fulfill_promise 2f1a03f419bac288  # a promise, read through exec_eval_datum
+src/pl/plpgsql/src/pl_exec.c assign_simple_var f0236c96b3ab6dc6  # where a promise stores its value
+src/backend/commands/trigger.c ExecCallTriggerFunc 8e301c9c23e43669  # the call: no arguments, isnull false, the per-tuple memory
+src/backend/executor/spi.c SPI_register_trigger_data 262a6eb9b5c3214d  # relied on: it registers transition tables only, which decline
+
 # errsave_start() and errsave_finish() for a NULL context are ereport(ERROR),
 # which the helpers of src/plllvm_backend_bc.c rely on (plllvm.ops = backend)
 src/backend/utils/error/elog.c errsave_start 32ff7ceff9e1c380

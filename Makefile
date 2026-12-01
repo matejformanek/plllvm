@@ -380,6 +380,10 @@ PLPGSQL_TESTS = plpgsql_array plpgsql_cache plpgsql_call plpgsql_control \
 	plpgsql_transaction plpgsql_trap plpgsql_trigger plpgsql_varprops
 PLPGSQL_LOAD = -c session_preload_libraries=plllvm
 
+# the core tests of installcheck-plpgsql-pj: plpgsql, and those with trigger
+# functions, which need test_setup and nothing else of the schedule
+PJPL_CORE = plpgsql triggers generated_stored generated_virtual updatable_views
+
 # $(call plpgsql_suite,name,PGOPTIONS)
 plpgsql_suite = \
 	export PGOPTIONS='$(2)' && \
@@ -562,7 +566,7 @@ pjpl_suite = \
 	{ export PJ_COMPILED=$(CURDIR)/$(PJPL)/$(1)/compiled.txt; \
 		$(pg_regress_installcheck) --host=/tmp --port=$(PLLLVM_PORT) --use-existing \
 		--inputdir=$(5) --dlpath=$(PG_BUILD)/src/test/regress \
-		--outputdir=$(PJPL)/$(1)/core --dbname=regression plpgsql || true; }
+		--outputdir=$(PJPL)/$(1)/core --dbname=regression $(PJPL_CORE) || true; }
 
 installcheck-plpgsql-pj: port-ok
 	@case "$(origin PLLLVM_PORT):$(PLLLVM_PORT)" in file:*|*:|*:544[2-5]) \
@@ -570,7 +574,7 @@ installcheck-plpgsql-pj: port-ok
 	  exit 1;; esac
 	rm -rf $(PJPL)
 	$(call pjpl_inputs,$(PJPL)/in/pl,$(PG_SRC)/src/pl/plpgsql/src,$(PLPGSQL_TESTS))
-	$(call pjpl_inputs,$(PJPL)/in/core,$(PG_SRC)/src/test/regress,plpgsql)
+	$(call pjpl_inputs,$(PJPL)/in/core,$(PG_SRC)/src/test/regress,$(PJPL_CORE))
 	$(call pjpl_suite,base,,,$(PG_SRC)/src/pl/plpgsql/src,$(PG_SRC)/src/test/regress)
 	$(call pjpl_suite,off,$(PLPGSQL_LOAD) -c plllvm.plpgsql_jit=off,--load-extension=plllvm,$(PJPL)/in/pl,$(PJPL)/in/core)
 	$(call pjpl_suite,on,$(PLPGSQL_LOAD),--load-extension=plllvm,$(PJPL)/in/pl,$(PJPL)/in/core)
