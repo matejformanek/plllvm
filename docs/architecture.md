@@ -23,7 +23,7 @@ plpgsql_jit` (v0.3).
 | `src/plllvm_pj.c`, `src/plllvm_pj.h` | `LANGUAGE plpgsql_jit`: the call handler, the side entry of each PL/pgSQL function, translation in a subtransaction, guards, the error context, the counters of `plllvm_pj_stats()`; includes `plpgsql.h` |
 | `src/plllvm_pj_boxed.c` | `plpgsql_jit`: the expressions the compiler does not do, run by the executor on the translator's copy of the planned tree, and the per-transaction state they use; includes no `plpgsql.h` |
 | `src/plllvm_pj_sites.c` | `plpgsql_jit`: the sites, the calls compiled code makes through fmgr and the I/O functions, built per level and transaction; includes no `plpgsql.h` |
-| `src/plllvm_pj_rc.c` | `plpgsql_jit`: records, on a stand-in for PL/pgSQL's execution state: its datums, the reads and writes of a record by PL/pgSQL's own functions, the executor's steps for it, the parameters of a statement that name its fields; includes `plpgsql.h` |
+| `src/plllvm_pj_rc.c` | `plpgsql_jit`: records and promises, on a stand-in for PL/pgSQL's execution state: its datums, the reads and writes of a record by PL/pgSQL's own functions, the executor's steps for it, the parameters of a statement that name its fields; the entry and the exit of a trigger function; includes `plpgsql.h` |
 | `src/plllvm_pj_records.c` | `plpgsql_jit`: the result of a function with OUT parameters or a composite type, the conversion to the declared type at the exit of a call and the tools/pl-drift list of the PostgreSQL functions it takes that from; includes no `plpgsql.h` |
 | `src/plllvm_pj_sql.c` | `plpgsql_jit`: the SQL statements of a function, run by SPI on PL/pgSQL's plans: the parameter lists, the execution and its result codes, the checks of a statement's plan; includes `plpgsql.h` |
 | `src/plllvm_pj_translate.c` | `plpgsql_jit`: scope of a function, the planned trees of its expressions, the casts to their targets, the IR of a function (statements, loops, labels, positions); includes `plpgsql.h` |
@@ -488,6 +488,41 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     statement that names no field has a list without hooks. The list of a
     level, which trees for the executor read, gets only `paramCompile`, and
     only in a function with a record.
+  * Trigger functions. A function that returns `trigger` (not an event
+    trigger) is compiled, for BEFORE, AFTER and INSTEAD OF, row and
+    statement, INSERT, UPDATE, DELETE and TRUNCATE triggers, partitions and
+    constraint triggers included. The code starts with the entry of
+    `plpgsql_exec_trigger()` written again over the stand-in
+    (`plllvm_pj_trig_enter()`): NEW and OLD are built as PL/pgSQL builds them
+    (both, so that a reference to the one the event lacks reads NULL), set
+    from the tuples of the event without a copy, the generated columns of a
+    BEFORE UPDATE NEW read NULL, and `trigdata` is set at every call. The
+    promises (TG_OP, TG_NAME, TG_ARGV, ...) are datums of the stand-in too
+    (`plllvm_pj_standin_datum()`): PL/pgSQL fills one when it is first read, by
+    its own functions, and the end of the call gives the copies back as the
+    function has them. The exit (`plllvm_pj_trig_ret()`) is the exit of
+    `plpgsql_exec_trigger()`: a NULL, or the result of a statement trigger,
+    is no tuple; the row that came in as NEW or OLD is returned as it is;
+    another row is formed and converted in the memory of the level
+    (42804 "during function exit" for a structure that does not match) and
+    the handler copies it. The null flag is an argument, since the flag of
+    the context is that of the last evaluation. The end of the body raises
+    2F005 with the trigger's text. A trigger with a transition table is the
+    interpreter's (`trigger:transition table` at the first call, and at every
+    entry `interpreted:transition table`, since CREATE OR REPLACE TRIGGER
+    keeps the function). A statement that writes declines (`trigger:dml`).
+    The funccache key has the trigger, so a partitioned table has one entry,
+    and one translation, for each partition.
+  * A variant of a trigger function is made for an event: the timing, the
+    level and the operation (`PjVariant.event`). TG_OP, TG_WHEN and TG_LEVEL
+    are constants of it, and an IF, ELSIF or searched CASE arm whose
+    condition they decide (text comparisons and the logic of them, nothing
+    else: it cannot raise) is not emitted if it does not run, nor is it
+    waited for when its expressions are not planned. Such a function does not
+    wait for the arms of the events it is not fired by. A trigger function
+    that waits is looked at again at its 1st, 2nd, 4th, 8th waiting call and
+    so on, and at every 1,024th after that, and the count starts again when
+    it is translated.
   * Not in scope: an assignment to a record or a field of one, `SELECT INTO` a
     record, record arguments, a record with a default and a record as the result
     of a scalar function (all `datum:record`).

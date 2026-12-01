@@ -616,7 +616,7 @@ pl-drift:
 # at opt level 0 and 2, NREC recursive ones, NREF over text and numeric and
 # NELEM of reads and stores of array elements, NSQL of PERFORM, SELECT INTO and
 # statements for SPI, NDML of the same with INSERT, UPDATE and DELETE, NFORS of
-# the same with FOR loops over a query, NROW of
+# the same with FOR loops over a query, NTRIG of trigger functions, NROW of
 # OUT parameters and composite results, in the throwaway database pj_fuzz.  A
 # difference is reported by seed, with the program and both outputs in
 # results-fuzz/.  Not part of installcheck or verify.  NCX programs of each of
@@ -631,6 +631,7 @@ NSQL ?= 500
 NDML ?= 500
 NROW ?= 500
 NFORS ?= 500
+NTRIG ?= 500
 SEED ?= 1
 
 .PHONY: fuzz-pj check-pj-fuzz check-oracle
@@ -666,6 +667,8 @@ fuzz-pj: port-ok check-oracle
 	    --mode dml --n $(NDML) --seed $(SEED) --opt-level $$o --out results-fuzz/dml-O$$o || rc=1; \
 	  $(PJ_FUZZ) \
 	    --mode fors --n $(NFORS) --seed $(SEED) --opt-level $$o --out results-fuzz/fors-O$$o || rc=1; \
+	  $(PJ_FUZZ) \
+	    --mode trig --n $(NTRIG) --seed $(SEED) --opt-level $$o --out results-fuzz/trig-O$$o || rc=1; \
 	  $(PJ_FUZZ) \
 	    --mode row --n $(NROW) --seed $(SEED) --opt-level $$o --out results-fuzz/row-O$$o || rc=1; \
 	done; \
@@ -726,6 +729,9 @@ check-pj-fuzz: port-ok
 	$(PJ_FUZZ) \
 	  --mode fors --seed 21 --n 150 --opt-level 0 --out results-fuzz/fors-O0 > results-fuzz/fors-O0.log; \
 	  rc=$$?; cat results-fuzz/fors-O0.log >&2; [ $$rc = 0 ]
+	$(PJ_FUZZ) \
+	  --mode trig --seed 21 --n 150 --opt-level 0 --out results-fuzz/trig-O0 > results-fuzz/trig-O0.log; \
+	  rc=$$?; cat results-fuzz/trig-O0.log >&2; [ $$rc = 0 ]
 	$(PJ_FUZZ) \
 	  --mode row --seed 21 --n 150 --opt-level 0 --out results-fuzz/row-O0 > results-fuzz/row-O0.log; \
 	  rc=$$?; cat results-fuzz/row-O0.log >&2; [ $$rc = 0 ]

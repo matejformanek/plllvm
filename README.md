@@ -251,7 +251,9 @@ type that no variable holds, OUT parameters (one or several, `INOUT` of a
 scalar) and a composite result from a row expression, with the conversion to
 the declared type that PL/pgSQL makes (no composite or domain OUT parameter,
 also among several, and no domain over a
-composite type). An expression is a bare
+composite type), and a trigger function (a DML trigger of any timing and
+level; not one with a transition table, and not a statement that writes, which
+declines as `trigger:dml`; NEW and OLD may be read, not assigned). An expression is a bare
 variable or constant, or one of `bool`, `int4`, `int8` and `float8` as in the
 expression JIT; any other expression that PL/pgSQL plans as simple, calls of
 non-volatile functions included, is evaluated by the executor and costs what
