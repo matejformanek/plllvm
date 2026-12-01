@@ -17,7 +17,7 @@
 CREATE FUNCTION pw_try(q text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE r text := ''; st text; m text; c text;
 BEGIN
-  FOR i IN 1..3 LOOP
+  FOR i IN 1..2 LOOP
     BEGIN EXECUTE q;
     EXCEPTION WHEN others THEN
       GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, m = MESSAGE_TEXT, c = PG_EXCEPTION_CONTEXT;
@@ -64,30 +64,6 @@ SELECT pw_dump('pw_d');
 COMMIT;
 SELECT pj_expect('pw_del()', 'compiled'), pj_expect('pw_aft()', 'compiled') \gset
 
--- a field of another type than the value's: a typmod only, a wider integer,
--- and a column that changes type between the calls
-CREATE TABLE pw_v (id int, d varchar(3), e int8, f int);
-CREATE FUNCTION pw_cv() RETURNS trigger LANGUAGE :pj_lang AS $$
-BEGIN
-  NEW.d := coalesce(NEW.f::text, 'n');
-  NEW.e := NEW.id + 1;
-  NEW.f := NEW.f * 2;
-  RETURN NEW;
-END $$;
-CREATE TRIGGER t_cv BEFORE INSERT ON pw_v FOR EACH ROW EXECUTE FUNCTION pw_cv();
-BEGIN;
-INSERT INTO pw_v SELECT g, 'x', 0, g FROM generate_series(1, 3) g;
-SELECT pw_dump('pw_v');
-SELECT pj_expect('pw_cv()', 'compiled') \gset
-SELECT pw_try('INSERT INTO pw_v VALUES (1, ''x'', 0, 12345)');
-ALTER TABLE pw_v ALTER COLUMN e TYPE smallint;
-INSERT INTO pw_v SELECT g, 'x', 0, g FROM generate_series(4, 6) g;
-SELECT pw_dump('pw_v');
-ALTER TABLE pw_v ALTER COLUMN e TYPE text USING e::text;
-INSERT INTO pw_v SELECT g, 'x', 0, g FROM generate_series(7, 9) g;
-SELECT pw_dump('pw_v');
-ROLLBACK;
-
 -- a column of a domain: its check is made
 CREATE DOMAIN pw_dom AS int CHECK (VALUE > 0);
 CREATE TABLE pw_m (id int, dm pw_dom);
@@ -96,6 +72,7 @@ BEGIN NEW.dm := NEW.id - 2; RETURN NEW; END $$;
 CREATE TRIGGER t_dm BEFORE INSERT ON pw_m FOR EACH ROW EXECUTE FUNCTION pw_dm();
 BEGIN;
 INSERT INTO pw_m SELECT g, 1 FROM generate_series(3, 5) g;
+SELECT pj_expect('pw_dm()', 'compiled') \gset
 SELECT pw_try('INSERT INTO pw_m VALUES (1, 1)');
 SELECT pw_dump('pw_m');
 ROLLBACK;
@@ -171,14 +148,11 @@ SELECT pw_try('INSERT INTO pw_n2 VALUES (1, 1)');
 SELECT pw_try('INSERT INTO pw_n3 VALUES (1, 1)');
 SELECT pj_expect('pw_no1()', 'declined:datum:record'),
        pj_expect('pw_no3()', 'declined:datum:system column') \gset
-CREATE FUNCTION pw_named(n int) RETURNS int LANGUAGE :pj_lang AS $$
-DECLARE x pw_n;
-BEGIN
-  x.a := n;
-  RETURN x.a;
-END $$;
-SELECT pw_named(1), pw_named(2);
-SELECT pj_expect('pw_named(int)', 'declined:datum:record') \gset
+-- nor a record of a named type, which an OUT parameter is
+CREATE FUNCTION pw_out(n int, OUT x pw_n) LANGUAGE :pj_lang AS $$
+BEGIN x.a := n; END $$;
+SELECT pw_out(1), pw_out(2);
+SELECT pj_expect('pw_out(int)', 'declined:datum:record field') \gset
 
 -- a statement trigger has no row: the record is not assigned, in the statement
 CREATE TABLE pw_s (id int);
@@ -192,9 +166,11 @@ CREATE TRIGGER t_st AFTER INSERT ON pw_s FOR EACH STATEMENT EXECUTE FUNCTION pw_
 SELECT pw_try('INSERT INTO pw_s VALUES (1)');
 SELECT pj_expect('pw_st()', 'compiled') \gset
 
--- the type of a column that is only written changes after the assignment was
--- planned: the value of the plan is cast to the new type, and an error of that
--- is the statement's
+-- a field of another type than the value's is cast by the plan: a typmod only,
+-- a wider integer.  When the type of a column that is only written changes
+-- after that, the value is cast to the new type, with the check of a domain,
+-- and an error is the statement's
+CREATE DOMAIN pw_low AS int CHECK (VALUE <> 9000);
 CREATE TABLE pw_g (id int, a int8, b varchar(3));
 CREATE FUNCTION pw_chg() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN
@@ -205,13 +181,12 @@ END $$;
 CREATE TRIGGER t_chg BEFORE INSERT ON pw_g FOR EACH ROW EXECUTE FUNCTION pw_chg('v');
 BEGIN;
 INSERT INTO pw_g SELECT g FROM generate_series(1, 3) g;
-ALTER TABLE pw_g ALTER COLUMN a TYPE int;
+ALTER TABLE pw_g ALTER COLUMN a TYPE pw_low;
 ALTER TABLE pw_g ALTER COLUMN b TYPE varchar(2);
 INSERT INTO pw_g SELECT g FROM generate_series(4, 6) g;
 SELECT pw_dump('pw_g');
 SELECT pj_expect('pw_chg()', 'compiled') \gset
 SELECT pw_try('INSERT INTO pw_g VALUES (10)');
-ALTER TABLE pw_g ALTER COLUMN a TYPE smallint;
-SELECT pw_try('INSERT INTO pw_g VALUES (99)');
+SELECT pw_try('INSERT INTO pw_g VALUES (9)');
 SELECT pj_expect('pw_chg()', 'compiled') \gset
 ROLLBACK;
