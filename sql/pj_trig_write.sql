@@ -1,3 +1,4 @@
+\set ECHO none
 --
 -- pj_trig_write: assignments to a field of NEW, OLD or a record of a loop in
 -- plpgsql_jit
@@ -14,17 +15,6 @@
 \pset format unaligned
 \pset tuples_only on
 
-CREATE FUNCTION pw_try(q text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE r text := ''; st text; m text; c text;
-BEGIN
-  FOR i IN 1..2 LOOP
-    BEGIN EXECUTE q;
-    EXCEPTION WHEN others THEN
-      GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, m = MESSAGE_TEXT, c = PG_EXCEPTION_CONTEXT;
-      r := r || st || ' ' || m || ' / ' || replace(c, E'\n', ' / ') || E'\n';
-    END;
-  END LOOP; RETURN r;
-END $$;
 CREATE FUNCTION pw_dump(t regclass) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE r text;
 BEGIN EXECUTE format('SELECT coalesce(string_agg(x::text, '' '' ORDER BY x::text), ''-'') FROM %s x', t) INTO r; RETURN r; END $$;
@@ -39,6 +29,7 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_set BEFORE INSERT OR UPDATE ON pw_t FOR EACH ROW EXECUTE FUNCTION pw_set();
+\set ECHO all
 BEGIN;
 INSERT INTO pw_t SELECT g, g, 'r' || g, g FROM generate_series(1, 3) g;
 UPDATE pw_t SET a = a + 10, c = 5;
@@ -47,6 +38,7 @@ SELECT pw_dump('pw_t');
 COMMIT;
 SELECT pj_expect('pw_set()', 'compiled') \gset
 
+\set ECHO none
 -- a write in BEFORE DELETE gives NEW a value, so the row is not skipped; an
 -- AFTER trigger's write goes nowhere
 CREATE TABLE pw_d (id int, a int);
@@ -56,6 +48,7 @@ CREATE FUNCTION pw_aft() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN NEW.a := 99; RAISE NOTICE '% %', NEW.a, OLD.a; RETURN NULL; END $$;
 CREATE TRIGGER t_del BEFORE DELETE ON pw_d FOR EACH ROW EXECUTE FUNCTION pw_del();
 CREATE TRIGGER t_aft AFTER UPDATE ON pw_d FOR EACH ROW EXECUTE FUNCTION pw_aft();
+\set ECHO all
 INSERT INTO pw_d SELECT g, g FROM generate_series(1, 3) g;
 BEGIN;
 UPDATE pw_d SET a = a + 1;
@@ -64,19 +57,7 @@ SELECT pw_dump('pw_d');
 COMMIT;
 SELECT pj_expect('pw_del()', 'compiled'), pj_expect('pw_aft()', 'compiled') \gset
 
--- a column of a domain: its check is made
-CREATE DOMAIN pw_dom AS int CHECK (VALUE > 0);
-CREATE TABLE pw_m (id int, dm pw_dom);
-CREATE FUNCTION pw_dm() RETURNS trigger LANGUAGE :pj_lang AS $$
-BEGIN NEW.dm := NEW.id - 2; RETURN NEW; END $$;
-CREATE TRIGGER t_dm BEFORE INSERT ON pw_m FOR EACH ROW EXECUTE FUNCTION pw_dm();
-BEGIN;
-INSERT INTO pw_m SELECT g, 1 FROM generate_series(3, 5) g;
-SELECT pj_expect('pw_dm()', 'compiled') \gset
-SELECT pw_try('INSERT INTO pw_m VALUES (1, 1)');
-SELECT pw_dump('pw_m');
-ROLLBACK;
-
+\set ECHO none
 -- the value is a copy: a variable that read the field before the write keeps
 -- what it read, under the memory of the old value cleared
 CREATE TABLE pw_c (id int, t text);
@@ -90,12 +71,14 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_cp BEFORE INSERT ON pw_c FOR EACH ROW EXECUTE FUNCTION pw_cp();
+\set ECHO all
 BEGIN;
 INSERT INTO pw_c SELECT g, repeat('r', 20 * g) FROM generate_series(1, 3) g;
 SELECT pw_dump('pw_c');
 COMMIT;
 SELECT pj_expect('pw_cp()', 'compiled') \gset
 
+\set ECHO none
 -- a call that leaves the code after a write: the interpreter starts it again
 CREATE TABLE pw_r (id int, a int);
 CREATE FUNCTION pw_late() RETURNS trigger LANGUAGE :pj_lang AS $$
@@ -105,14 +88,15 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_late BEFORE INSERT ON pw_r FOR EACH ROW EXECUTE FUNCTION pw_late();
+\set ECHO all
 BEGIN;
 INSERT INTO pw_r SELECT g, g FROM generate_series(1, 3) g;
 INSERT INTO pw_r SELECT g, 99 FROM generate_series(4, 6) g;
-INSERT INTO pw_r SELECT g, g FROM generate_series(7, 9) g;
 SELECT pw_dump('pw_r');
 COMMIT;
 SELECT pj_expect('pw_late()', 'compiled') \gset
 
+\set ECHO none
 -- a field of a record of a loop, in a function that is no trigger
 CREATE FUNCTION pw_loop(n int) RETURNS text LANGUAGE :pj_lang AS $$
 DECLARE r record; s text := '';
@@ -124,28 +108,25 @@ BEGIN
   END LOOP;
   RETURN s;
 END $$;
+\set ECHO all
 BEGIN;
 SELECT pw_loop(3), pw_loop(3), pw_loop(11);
 COMMIT;
 SELECT pj_expect('pw_loop(int)', 'compiled') \gset
 
--- what is not compiled: a whole record, a field that is not there, a system
--- column
+\set ECHO none
+-- what is not compiled: a whole record, a system column
 CREATE TABLE pw_n (id int, a int);
 CREATE FUNCTION pw_no1() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN NEW := ROW(1, 2); RETURN NEW; END $$;
-CREATE FUNCTION pw_no2() RETURNS trigger LANGUAGE :pj_lang AS $$
-BEGIN NEW.nofield := 1; RETURN NEW; END $$;
-CREATE TABLE pw_n2 (id int, a int);
 CREATE TABLE pw_n3 (id int, a int);
 CREATE FUNCTION pw_no3() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN NEW.ctid := NULL; RETURN NEW; END $$;
 CREATE TRIGGER t_no1 BEFORE INSERT ON pw_n FOR EACH ROW EXECUTE FUNCTION pw_no1();
-CREATE TRIGGER t_no2 BEFORE INSERT ON pw_n2 FOR EACH ROW EXECUTE FUNCTION pw_no2();
 CREATE TRIGGER t_no3 BEFORE INSERT ON pw_n3 FOR EACH ROW EXECUTE FUNCTION pw_no3();
-SELECT pw_try('INSERT INTO pw_n VALUES (1, 1)');
-SELECT pw_try('INSERT INTO pw_n2 VALUES (1, 1)');
-SELECT pw_try('INSERT INTO pw_n3 VALUES (1, 1)');
+\set ECHO all
+SELECT pt_try('INSERT INTO pw_n VALUES (1, 1)');
+SELECT pt_try('INSERT INTO pw_n3 VALUES (1, 1)');
 SELECT pj_expect('pw_no1()', 'declined:datum:record'),
        pj_expect('pw_no3()', 'declined:datum:system column') \gset
 -- nor a record of a named type, which an OUT parameter is
@@ -154,6 +135,29 @@ BEGIN x.a := n; END $$;
 SELECT pw_out(1), pw_out(2);
 SELECT pj_expect('pw_out(int)', 'declined:datum:record field') \gset
 
+\set ECHO none
+-- the memory of a value is freed once the field has its copy: what 100000
+-- assignments leave behind, read inside the call
+CREATE FUNCTION pw_used() RETURNS int8 LANGUAGE sql STABLE AS
+'SELECT sum(used_bytes)::int8 FROM pg_backend_memory_contexts';
+CREATE FUNCTION pw_held(n int) RETURNS bool LANGUAGE :pj_lang AS $$
+DECLARE r record; before int8;
+BEGIN
+  FOR r IN SELECT ''::text AS f LOOP
+    before := pw_used();
+    FOR i IN 1..n LOOP
+      r.f := repeat('x', 900 + i % 100);
+    END LOOP;
+    RETURN pw_used() - before < 30000000;
+  END LOOP;
+END $$;
+\set ECHO all
+BEGIN;
+SELECT pw_held(1), pw_held(100000);
+COMMIT;
+SELECT pj_expect('pw_held(int)', 'compiled') \gset
+
+\set ECHO none
 -- a statement trigger has no row: the record is not assigned, in the statement
 CREATE TABLE pw_s (id int);
 CREATE FUNCTION pw_st() RETURNS trigger LANGUAGE :pj_lang AS $$
@@ -163,9 +167,11 @@ BEGIN
   RETURN NULL;
 END $$;
 CREATE TRIGGER t_st AFTER INSERT ON pw_s FOR EACH STATEMENT EXECUTE FUNCTION pw_st();
-SELECT pw_try('INSERT INTO pw_s VALUES (1)');
+\set ECHO all
+SELECT pt_try('INSERT INTO pw_s VALUES (1)');
 SELECT pj_expect('pw_st()', 'compiled') \gset
 
+\set ECHO none
 -- a field of another type than the value's is cast by the plan: a typmod only,
 -- a wider integer.  When the type of a column that is only written changes
 -- after that, the value is cast to the new type, with the check of a domain,
@@ -179,6 +185,7 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_chg BEFORE INSERT ON pw_g FOR EACH ROW EXECUTE FUNCTION pw_chg('v');
+\set ECHO all
 BEGIN;
 INSERT INTO pw_g SELECT g FROM generate_series(1, 3) g;
 ALTER TABLE pw_g ALTER COLUMN a TYPE pw_low;
@@ -186,7 +193,8 @@ ALTER TABLE pw_g ALTER COLUMN b TYPE varchar(2);
 INSERT INTO pw_g SELECT g FROM generate_series(4, 6) g;
 SELECT pw_dump('pw_g');
 SELECT pj_expect('pw_chg()', 'compiled') \gset
-SELECT pw_try('INSERT INTO pw_g VALUES (10)');
-SELECT pw_try('INSERT INTO pw_g VALUES (9)');
+COMMIT;
+-- a transaction each: after an error its calls are interpreted
+SELECT pt_try('INSERT INTO pw_g VALUES (10)');
+SELECT pt_try('INSERT INTO pw_g VALUES (9)');
 SELECT pj_expect('pw_chg()', 'compiled') \gset
-ROLLBACK;

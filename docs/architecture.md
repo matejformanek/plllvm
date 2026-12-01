@@ -510,7 +510,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     2F005 with the trigger's text. A trigger with a transition table is the
     interpreter's (`trigger:transition table` at the first call, and at every
     entry `interpreted:transition table`, since CREATE OR REPLACE TRIGGER
-    keeps the function). A statement that writes declines (`trigger:dml`).
+    keeps the function); a trigger declined for REFERENCING stays declined
+    after OR REPLACE drops the clause, until the function is replaced. A
+    statement that writes declines (`trigger:dml`).
     The funccache key has the trigger, so a partitioned table has one entry,
     and one translation, for each partition.
   * A variant of a trigger function is made for an event: the timing, the
@@ -518,11 +520,11 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     are constants of it, and an IF, ELSIF or searched CASE arm whose
     condition they decide (text comparisons and the logic of them, nothing
     else: it cannot raise) is not emitted if it does not run, nor is it
-    waited for when its expressions are not planned. Such a function does not
-    wait for the arms of the events it is not fired by. A trigger function
-    that waits is looked at again at its 1st, 2nd, 4th, 8th waiting call and
-    so on, and at every 1,024th after that, and the count starts again when
-    it is translated.
+    waited for when its expressions are not planned. An AND or OR with other
+    arguments is decided too, by a leading run of decided ones that ends its
+    evaluation (`TG_OP = 'UPDATE' AND ...` for an INSERT). Such a function
+    does not wait for the arms of the events it is not fired by. The values
+    are asked of PL/pgSQL once for each event of an entry (`entry_fold()`).
   * An assignment to a field of a record declared `record` (`NEW.f := e`, a
     field of the record of a `FOR` loop) is compiled: the value is cast to
     the type of the field by `plllvm_pj_rec_setfield()` (domain checks

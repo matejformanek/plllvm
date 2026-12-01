@@ -107,6 +107,14 @@ typedef enum PjState
 	PJ_DECLINED					/* runs in PL/pgSQL for good */
 } PjState;
 
+/* what an event of a trigger function decides, kept per event */
+typedef struct PjEventFold
+{
+	struct PjEventFold *next;
+	uint32		event;
+	PjFold		fold;
+} PjEventFold;
+
 typedef struct PjEntry
 {
 	PLpgSQL_function *func;		/* hash key */
@@ -127,8 +135,6 @@ typedef struct PjEntry
 	PjHarvest  *harvest;
 	int			frames;			/* compiled calls running */
 	bool		waiting;		/* see translate_guarded() */
-	int64		wait_calls;		/* calls that found it waiting since it last
-								 * translated, see wait_due() */
 	bool		per_argtypes;	/* funccache has a struct per argument types,
 								 * so a route proves the struct only through
 								 * fn_extra */
@@ -140,6 +146,7 @@ typedef struct PjEntry
 	int			deopt_expr;		/* expression of the last deopt, or -1 */
 	TransactionId fn_xmin;		/* only for an Assert */
 	ItemPointerData fn_tid;
+	PjEventFold *folds;			/* in fn_cxt, see entry_fold() */
 } PjEntry;
 
 typedef enum PjMay
@@ -224,6 +231,7 @@ static inline PjRouteKey route_key(FunctionCallInfo fcinfo);
 static void route_fill(PLpgSQL_function *func, PjEntry *e, bool fresh);
 static bool decline_static(PLpgSQL_function *func, PjEntry *e);
 static bool decline_trigger(FunctionCallInfo fcinfo, PjEntry *e);
+static const PjFold *entry_fold(PjEntry *e, TriggerData *td);
 static PjEntry *entry_get(PLpgSQL_function *func);
 static void entry_reset_callback(void *arg);
 static Datum fall_back(FunctionCallInfo fcinfo, PjEntry *e, const char *path);
@@ -240,7 +248,6 @@ static Datum run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo,
 						  PjEntry *e);
 static Datum wait_step(PLpgSQL_function *func, FunctionCallInfo fcinfo,
 					   PjEntry *e);
-static bool wait_due(PjEntry *e);
 static Datum run(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e,
 				 PjVariant *v);
 static void activation_end(PLpgSQL_function *func, PjEntry *e,
@@ -716,6 +723,37 @@ entry_get(PLpgSQL_function *func)
 	return e;
 }
 
+/*
+ * What the event of a call decides, NULL for a call that is no trigger's.
+ * PL/pgSQL's functions are asked once for each event of the entry, as a
+ * trigger function that waits is looked at every call.
+ */
+static const PjFold *
+entry_fold(PjEntry *e, TriggerData *td)
+{
+	uint32		event = trigger_event(td);
+	MemoryContext oldcxt;
+	PjEventFold *f;
+
+	if (td == NULL)
+		return NULL;
+	for (f = e->folds; f != NULL; f = f->next)
+	{
+		if (f->event == event)
+			return &f->fold;
+	}
+
+	oldcxt = MemoryContextSwitchTo(e->func->fn_cxt);
+	f = palloc_object(PjEventFold);
+	f->event = event;
+	plllvm_pj_trig_fold(e->func, td, &f->fold);
+	MemoryContextSwitchTo(oldcxt);
+	f->next = e->folds;
+	e->folds = f;
+
+	return &f->fold;
+}
+
 static void
 entry_reset_callback(void *arg)
 {
@@ -766,17 +804,8 @@ static bool
 seen_step(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 {
 	PjScope		scope;
-	PjFold		fold;
 
 	e->retry = false;
-
-	/* a trigger function that waits looks again at calls ever further apart */
-	if (td != NULL && e->waiting && !wait_due(e))
-	{
-		e->last_path = "waiting";
-		return false;
-	}
-
 	switch (may_translate(func, e, true))
 	{
 		case PJ_MAY_NOT:
@@ -796,9 +825,7 @@ seen_step(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 		return false;
 	}
 
-	if (td != NULL)
-		plllvm_pj_trig_fold(func, td, &fold);
-	plllvm_pj_classify(&scope, td != NULL ? &fold : NULL);
+	plllvm_pj_classify(&scope, entry_fold(e, td));
 	if (scope.nnotsimple > 0)
 	{
 		decline_idle(e, "not simple");
@@ -841,6 +868,7 @@ seen_step(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 typedef struct PjBuild
 {
 	PLpgSQL_function *func;
+	PjEntry    *e;
 	const PjScope *scope;		/* NULL: add the variant to the harvest */
 	PjHarvest  *harvest;
 	PjVariant  *variant;
@@ -876,15 +904,8 @@ build_run(PjBuild *b)
 		b->variant->event = trigger_event(b->td);
 	}
 
-	if (b->td != NULL)
-	{
-		PjFold		fold;
-
-		plllvm_pj_trig_fold(b->func, b->td, &fold);
-		b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant, &fold);
-	}
-	else
-		b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant, NULL);
+	b->emitted = plllvm_pj_emit(b->func, b->harvest, b->variant,
+								entry_fold(b->e, b->td));
 }
 
 /*
@@ -945,7 +966,7 @@ static bool
 translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope,
 				  TriggerData *td)
 {
-	PjBuild		b = {func, scope};
+	PjBuild		b = {func, e, scope};
 	ErrorData  *edata;
 	instr_time	start;
 	instr_time	elapsed;
@@ -990,7 +1011,6 @@ translate_guarded(PLpgSQL_function *func, PjEntry *e, PjScope *scope,
 	else
 	{
 		e->waiting = false;
-		e->wait_calls = 0;
 		INSTR_TIME_SET_CURRENT(elapsed);
 		INSTR_TIME_SUBTRACT(elapsed, start);
 		b.variant->translate_ms = INSTR_TIME_GET_MILLISEC(elapsed);
@@ -1020,7 +1040,7 @@ variant_guarded(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 {
 	PjHarvest  *h = e->harvest;
 	PjVariant  *v = MemoryContextAllocZero(h->cxt, sizeof(PjVariant));
-	PjBuild		b = {func, NULL, h, v};
+	PjBuild		b = {func, e, NULL, h, v};
 	ErrorData  *edata;
 	instr_time	start;
 	instr_time	elapsed;
@@ -1069,7 +1089,6 @@ variant_guarded(PLpgSQL_function *func, PjEntry *e, TriggerData *td)
 	v->mod->translate_ms = v->translate_ms;
 	v->next = h->variants;
 	h->variants = v;
-	e->wait_calls = 0;
 	e->translations++;
 	plllvm_pj_count.translations++;
 
@@ -1166,36 +1185,13 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 }
 
 /* a variant waiting for plans: translate again once none is missing */
-/*
- * A trigger function that waits for plans is looked at again at its 1st, 2nd,
- * 4th, 8th waiting call and so on, and at every 1,024th once past that: a
- * look walks its statements, which a trigger that fires for every row of a
- * statement must not pay at every call.  The count starts again when the
- * function is translated.  Other functions are looked at every call, as
- * before.
- */
-static bool
-wait_due(PjEntry *e)
-{
-	int64		n = ++e->wait_calls;
-
-	return n <= 1024 ? (n & (n - 1)) == 0 : n % 1024 == 0;
-}
-
 static Datum
 wait_step(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 {
 	PjScope		scope;
-	PjFold		fold;
-	TriggerData *td = trigger_data(fcinfo);
-
-	if (td != NULL && !wait_due(e))
-		return fall_back(fcinfo, e, "waiting");
 
 	plllvm_pj_scope(func, &scope);
-	if (td != NULL)
-		plllvm_pj_trig_fold(func, td, &fold);
-	plllvm_pj_classify(&scope, td != NULL ? &fold : NULL);
+	plllvm_pj_classify(&scope, entry_fold(e, trigger_data(fcinfo)));
 	if (scope.nunplanned == 0)
 	{
 		e->state = PJ_SEEN;

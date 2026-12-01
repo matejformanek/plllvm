@@ -294,6 +294,7 @@ PjEmitResult
 PjEntry
 PjEnv
 PjErrArg
+PjEventFold
 PjExpr
 PjFold
 PjForError

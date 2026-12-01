@@ -947,8 +947,9 @@ plllvm_pj_per_argtypes(PLpgSQL_function *func)
 }
 
 /*
- * A condition that an event decides: it has TG_OP, TG_WHEN and TG_LEVEL, and
- * constants, in comparisons of text and the logic of them, which cannot raise
+ * Does a tree have more than an event decides?  What it decides has TG_OP,
+ * TG_WHEN and TG_LEVEL, and constants, in comparisons of text and the logic of
+ * them, which cannot raise.
  */
 static bool
 fold_unfit(Node *node, const PjFold *fold)
@@ -1015,22 +1016,53 @@ fold_bind(Node *node, const PjFold *fold)
 }
 
 /*
+ * What a boolean tree comes to under an event, or NULL where the event does
+ * not decide it.  An AND or OR that has more than that in it is decided by an
+ * argument that ends its evaluation (false for AND, true for OR) when every
+ * argument before that one is decided as well: the executor takes them in
+ * order, and one that may raise must not be passed over.
+ */
+static Const *
+fold_value(Node *node, const PjFold *fold)
+{
+	BoolExpr   *b = (BoolExpr *) node;
+
+	if (!fold_unfit(node, fold))
+	{
+		Node	   *result = eval_const_expressions(NULL, fold_bind(node, fold));
+
+		return IsA(result, Const) ? (Const *) result : NULL;
+	}
+	if (!IsA(node, BoolExpr) || b->boolop == NOT_EXPR)
+		return NULL;
+	foreach_ptr(Node, arg, b->args)
+	{
+		Const	   *c = fold_value(arg, fold);
+
+		if (c == NULL)
+			break;
+		if (!c->constisnull &&
+			DatumGetBool(c->constvalue) == (b->boolop == OR_EXPR))
+			return c;
+	}
+	return NULL;
+}
+
+/*
  * The value of a condition under an event, 1 or 0 (NULL is false, as IF
  * takes it), or -1 where it is not decided by the event
  */
 static int8
 fold_cond(Expr *tree, const PjFold *fold)
 {
-	Node	   *result;
+	Const	   *c;
 
-	if (tree == NULL || exprType((Node *) tree) != BOOLOID ||
-		fold_unfit((Node *) tree, fold))
+	if (tree == NULL || exprType((Node *) tree) != BOOLOID)
 		return -1;
-	result = eval_const_expressions(NULL, fold_bind((Node *) tree, fold));
-	if (!IsA(result, Const))
+	c = fold_value((Node *) tree, fold);
+	if (c == NULL)
 		return -1;
-	return !((Const *) result)->constisnull &&
-		DatumGetBool(((Const *) result)->constvalue);
+	return !c->constisnull && DatumGetBool(c->constvalue);
 }
 
 /* is the expression in an arm that a condition of the event excludes */

@@ -34,6 +34,21 @@ BEGIN
   END IF;
 END
 $$;
+-- pt_w runs q n times, in a call of its own; pt_try gives back the errors of
+-- n runs of it, with their CONTEXT
+CREATE FUNCTION pt_w(q text, n int DEFAULT 3) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN FOR i IN 1..n LOOP EXECUTE q; END LOOP; END $$;
+CREATE FUNCTION pt_try(q text, n int DEFAULT 3) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text := ''; st text; m text; c text;
+BEGIN
+  FOR i IN 1..n LOOP
+    BEGIN EXECUTE q;
+    EXCEPTION WHEN others THEN
+      GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, m = MESSAGE_TEXT, c = PG_EXCEPTION_CONTEXT;
+      r := r || st || ' ' || m || ' / ' || replace(c, E'\n', ' / ') || E'\n';
+    END;
+  END LOOP; RETURN r;
+END $$;
 -- pj_variant: the variant of fn that the session's settings select does, or
 -- does not, run expressions in the executor (boxed) and may be started again
 -- by the interpreter (restartable).  Nothing on stock, with plllvm.plpgsql_jit

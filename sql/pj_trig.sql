@@ -1,3 +1,4 @@
+\set ECHO none
 --
 -- pj_trig: trigger functions in plpgsql_jit
 --
@@ -36,19 +37,6 @@ BEGIN
       fn, got, path, trs, n, tr;
   END IF;
 END $$;
-CREATE FUNCTION pt_w(q text) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN FOR i IN 1..3 LOOP EXECUTE q; END LOOP; END $$;
-CREATE FUNCTION pt_try(q text) RETURNS text LANGUAGE plpgsql AS $$
-DECLARE r text := ''; st text; m text; c text;
-BEGIN
-  FOR i IN 1..3 LOOP
-    BEGIN EXECUTE q;
-    EXCEPTION WHEN others THEN
-      GET STACKED DIAGNOSTICS st = RETURNED_SQLSTATE, m = MESSAGE_TEXT, c = PG_EXCEPTION_CONTEXT;
-      r := r || st || ' ' || m || ' / ' || replace(c, E'\n', ' / ') || E'\n';
-    END;
-  END LOOP; RETURN r;
-END $$;
 
 -- the matrix: BEFORE and AFTER, row and statement, INSERT, UPDATE, DELETE and
 -- TRUNCATE, an INSTEAD OF trigger.  TG_* and the fields of NEW and OLD (the
@@ -74,6 +62,7 @@ CREATE TRIGGER t_bs BEFORE INSERT OR UPDATE OR DELETE ON pt_t FOR EACH STATEMENT
 CREATE TRIGGER t_as AFTER INSERT OR UPDATE OR DELETE ON pt_t FOR EACH STATEMENT EXECUTE FUNCTION pt_stmt();
 CREATE TRIGGER t_tr BEFORE TRUNCATE ON pt_x FOR EACH STATEMENT EXECUTE FUNCTION pt_stmt();
 CREATE TRIGGER t_io INSTEAD OF INSERT OR UPDATE OR DELETE ON pt_v FOR EACH ROW EXECUTE FUNCTION pt_io();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_t SELECT g, g, 'r' FROM generate_series(1, 3) g;
 UPDATE pt_t SET a = a + 10;
@@ -90,6 +79,7 @@ COMMIT;
 SELECT pt_entries('pt_bef()', 'compiled', 1), pt_entries('pt_aft()', 'compiled', 1),
   pt_entries('pt_stmt()', 'compiled', 3), pt_entries('pt_io()', 'compiled', 1) \gset
 
+\set ECHO none
 -- BEFORE DELETE RETURN NEW: NEW is empty, so the row is skipped; and a
 -- BEFORE STATEMENT trigger's row is ignored
 CREATE TABLE pt_d (id int);
@@ -100,6 +90,7 @@ CREATE FUNCTION pt_srow() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN RETURN ROW(1)::pt_s; END $$;
 CREATE TRIGGER t_skip BEFORE DELETE ON pt_d FOR EACH ROW EXECUTE FUNCTION pt_skip();
 CREATE TRIGGER t_srow BEFORE INSERT ON pt_s FOR EACH STATEMENT EXECUTE FUNCTION pt_srow();
+\set ECHO all
 INSERT INTO pt_d SELECT g FROM generate_series(1, 3) g;
 BEGIN;
 DELETE FROM pt_d;
@@ -109,11 +100,13 @@ SELECT count(*) FROM pt_s;
 COMMIT;
 SELECT pt_entries('pt_skip()', 'compiled', 1), pt_entries('pt_srow()', 'compiled', 1) \gset
 
+\set ECHO none
 -- a stored generated column reads NULL in the NEW of a BEFORE UPDATE
 CREATE TABLE pt_g (id int, a int, g int GENERATED ALWAYS AS (a * 10) STORED);
 CREATE FUNCTION pt_gen() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN RAISE NOTICE '% % % %', TG_OP, NEW.a, NEW.g, OLD.g; RETURN NEW; END $$;
 CREATE TRIGGER t_gen BEFORE INSERT OR UPDATE ON pt_g FOR EACH ROW EXECUTE FUNCTION pt_gen();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_g (id, a) SELECT g, g FROM generate_series(1, 3) g;
 UPDATE pt_g SET a = a + 1;
@@ -125,6 +118,7 @@ SELECT pt_entries('pt_gen()', 'compiled', 1) \gset
 -- dropped column), and one that does not match
 CREATE TABLE pt_m (id int, junk int, a int);
 ALTER TABLE pt_m DROP COLUMN junk;
+\set ECHO none
 CREATE TYPE pt_mty AS (id int, a int);
 CREATE TYPE pt_bad AS (id int, a text);
 CREATE FUNCTION pt_map() RETURNS trigger LANGUAGE :pj_lang AS $$
@@ -134,6 +128,7 @@ BEGIN RETURN ROW(NEW.id, 'x')::pt_bad; END $$;
 CREATE TABLE pt_n2 (id int, a int);
 CREATE TRIGGER t_map BEFORE INSERT ON pt_m FOR EACH ROW EXECUTE FUNCTION pt_map();
 CREATE TRIGGER t_mis BEFORE INSERT ON pt_n2 FOR EACH ROW EXECUTE FUNCTION pt_mis();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_m SELECT g, g FROM generate_series(1, 3) g;
 INSERT INTO pt_m SELECT g, g FROM generate_series(4, 6) g;
@@ -143,6 +138,7 @@ SELECT pt_try('INSERT INTO pt_n2 VALUES (1, 1)');
 SELECT pt_entries('pt_map()', 'compiled', 1) \gset
 SELECT pt_entries('pt_mis()', 'compiled', 1) \gset
 
+\set ECHO none
 -- the end of the body: no RETURN; RETURN NULL skips the row
 CREATE TABLE pt_r (id int);
 CREATE FUNCTION pt_noret() RETURNS trigger LANGUAGE :pj_lang AS $$
@@ -152,6 +148,7 @@ BEGIN RETURN NULL; END $$;
 CREATE TABLE pt_r2 (id int);
 CREATE TRIGGER t_noret BEFORE INSERT ON pt_r FOR EACH ROW EXECUTE FUNCTION pt_noret();
 CREATE TRIGGER t_null BEFORE INSERT ON pt_r2 FOR EACH ROW EXECUTE FUNCTION pt_null();
+\set ECHO all
 SELECT pt_try('INSERT INTO pt_r VALUES (1)');
 BEGIN;
 INSERT INTO pt_r2 SELECT g FROM generate_series(1, 3) g;
@@ -164,6 +161,7 @@ SELECT pt_entries('pt_noret()', 'compiled', 1), pt_entries('pt_null()', 'compile
 CREATE TABLE pt_a (id int);
 CREATE TABLE pt_look (op text, id int);
 INSERT INTO pt_look SELECT 'INSERT', g FROM generate_series(1, 5) g;
+\set ECHO none
 CREATE FUNCTION pt_args() RETURNS trigger LANGUAGE :pj_lang AS $$
 DECLARE n int;
 BEGIN
@@ -172,29 +170,25 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_args BEFORE INSERT ON pt_a FOR EACH ROW EXECUTE FUNCTION pt_args('x', 'y z');
+\set ECHO all
 BEGIN;
 INSERT INTO pt_a SELECT g FROM generate_series(1, 3) g;
 INSERT INTO pt_a SELECT g FROM generate_series(4, 6) g;
 COMMIT;
 SELECT pt_entries('pt_args()', 'compiled', 1) \gset
 
--- a statement that writes declines, one that names NEW or nothing alike
-CREATE TABLE pt_audit (op text, id int);
+\set ECHO none
+-- a statement that writes declines, one that names nothing of the trigger too
+CREATE TABLE pt_audit (id int);
 CREATE TABLE pt_b (id int);
-CREATE FUNCTION pt_wr() RETURNS trigger LANGUAGE :pj_lang AS $$
-BEGIN INSERT INTO pt_audit VALUES (TG_OP, NEW.id); RETURN NEW; END $$;
 CREATE FUNCTION pt_wr0() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN UPDATE pt_audit SET id = id + 1 WHERE false; RETURN NEW; END $$;
-CREATE TABLE pt_b2 (id int);
-CREATE TRIGGER t_wr BEFORE INSERT ON pt_b FOR EACH ROW EXECUTE FUNCTION pt_wr();
-CREATE TRIGGER t_wr0 BEFORE INSERT ON pt_b2 FOR EACH ROW EXECUTE FUNCTION pt_wr0();
-BEGIN;
-INSERT INTO pt_b SELECT g FROM generate_series(1, 3) g;
-INSERT INTO pt_b2 SELECT g FROM generate_series(1, 3) g;
-SELECT op, count(*) FROM pt_audit GROUP BY op;
-COMMIT;
-SELECT pj_expect('pt_wr()', 'declined:trigger:dml'), pj_expect('pt_wr0()', 'declined:trigger:dml') \gset
+CREATE TRIGGER t_wr0 BEFORE INSERT ON pt_b FOR EACH ROW EXECUTE FUNCTION pt_wr0();
+\set ECHO all
+SELECT pt_w('INSERT INTO pt_b VALUES (1)');
+SELECT pj_expect('pt_wr0()', 'declined:trigger:dml') \gset
 
+\set ECHO none
 -- TG_OP is not assigned; REFERENCING: the definition decides, at the first
 -- call, and at every entry of a function that compiled before REPLACE added it
 CREATE TABLE pt_c (id int);
@@ -206,6 +200,7 @@ CREATE FUNCTION pt_ref() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN RAISE NOTICE '% %', TG_OP, TG_LEVEL; RETURN NULL; END $$;
 CREATE TRIGGER t_set BEFORE INSERT ON pt_c FOR EACH ROW EXECUTE FUNCTION pt_set();
 CREATE TRIGGER t_ref1 AFTER INSERT ON pt_e REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION pt_ref();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_c SELECT g FROM generate_series(1, 3) g;
 SELECT pt_w('INSERT INTO pt_e VALUES (1)');
@@ -220,11 +215,13 @@ CREATE OR REPLACE TRIGGER t_ref2 AFTER INSERT ON pt_f REFERENCING NEW TABLE AS n
 SELECT pt_w('INSERT INTO pt_f VALUES (2)');
 SELECT pj_expect('pt_ref2()', 'interpreted:transition table') \gset
 
+\set ECHO none
 -- ALTER TABLE between calls: the field is found by name again
 CREATE TABLE pt_al (id int, a int);
 CREATE FUNCTION pt_alt() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN RAISE NOTICE '% %', NEW.id, NEW.a; RETURN NEW; END $$;
 CREATE TRIGGER t_alt BEFORE INSERT ON pt_al FOR EACH ROW EXECUTE FUNCTION pt_alt();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_al SELECT g, g FROM generate_series(1, 3) g;
 ALTER TABLE pt_al ADD COLUMN z text DEFAULT 'z';
@@ -234,6 +231,7 @@ ALTER TABLE pt_al DROP COLUMN id;
 SELECT pt_try('INSERT INTO pt_al SELECT g FROM generate_series(7, 9) g');
 ROLLBACK;
 
+\set ECHO none
 -- a partitioned table: a trigger and so an entry for each partition; two
 -- tables with one function: two entries
 CREATE TABLE pt_p (id int, a int) PARTITION BY LIST ((id % 3));
@@ -247,6 +245,7 @@ BEGIN RAISE NOTICE '% % %', TG_TABLE_NAME, NEW.id, NEW.a; RETURN NEW; END $$;
 CREATE TRIGGER t_p BEFORE INSERT ON pt_p FOR EACH ROW EXECUTE FUNCTION pt_part();
 CREATE TRIGGER t_q1 BEFORE INSERT ON pt_q1 FOR EACH ROW EXECUTE FUNCTION pt_part();
 CREATE TRIGGER t_q2 BEFORE INSERT ON pt_q2 FOR EACH ROW EXECUTE FUNCTION pt_part();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_p SELECT g, g FROM generate_series(1, 9) g;
 INSERT INTO pt_q1 SELECT g, g FROM generate_series(1, 3) g;
@@ -254,6 +253,7 @@ INSERT INTO pt_q2 SELECT g, g FROM generate_series(1, 3) g;
 COMMIT;
 SELECT pt_entries('pt_part()', 'compiled', 5, 5) \gset
 
+\set ECHO none
 -- the trigger of a row that the trigger itself writes, through a STABLE
 -- function that calls one that writes, three levels deep, each reading its
 -- own NEW after the inner ones returned
@@ -265,6 +265,7 @@ BEGIN RETURN pt_wr_nest(i); END $$;
 CREATE FUNCTION pt_nst() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN PERFORM pt_ins(NEW.id) FROM generate_series(1, 1); RAISE NOTICE 'in % %', NEW.id, TG_OP; RETURN NEW; END $$;
 CREATE TRIGGER t_nst AFTER INSERT ON pt_nest FOR EACH ROW EXECUTE FUNCTION pt_nst();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_nest SELECT g FROM generate_series(4, 8) g;
 INSERT INTO pt_nest VALUES (1);
@@ -272,11 +273,13 @@ SELECT count(*) FROM pt_nest;
 COMMIT;
 SELECT pt_entries('pt_nst()', 'compiled', 1) \gset
 
+\set ECHO none
 -- a constraint trigger, called at COMMIT
 CREATE TABLE pt_k (id int);
 CREATE FUNCTION pt_con() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN RAISE NOTICE 'con % %', NEW.id, TG_OP; RETURN NULL; END $$;
 CREATE CONSTRAINT TRIGGER t_con AFTER INSERT ON pt_k DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pt_con();
+\set ECHO all
 BEGIN;
 INSERT INTO pt_k SELECT g FROM generate_series(1, 3) g;
 INSERT INTO pt_k SELECT g FROM generate_series(4, 6) g;

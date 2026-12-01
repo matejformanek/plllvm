@@ -1,3 +1,4 @@
+\set ECHO none
 --
 -- pj_trig_events: one variant of a trigger function per event
 --
@@ -17,9 +18,6 @@
 \pset format unaligned
 \pset tuples_only on
 
-CREATE FUNCTION pe_w(q text, n int DEFAULT 3) RETURNS void LANGUAGE plpgsql AS $$
-BEGIN FOR i IN 1..n LOOP EXECUTE q; END LOOP; END $$;
-
 -- a session of one event, and then of the others
 CREATE TABLE pe_t (id int, a int);
 CREATE FUNCTION pe_ev() RETURNS trigger LANGUAGE :pj_lang AS $$
@@ -30,6 +28,7 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_ev BEFORE INSERT OR UPDATE OR DELETE ON pe_t FOR EACH ROW EXECUTE FUNCTION pe_ev();
+\set ECHO all
 BEGIN;
 INSERT INTO pe_t SELECT g, g FROM generate_series(1, 3) g;
 SELECT pj_expect('pe_ev()', 'compiled') \gset
@@ -43,6 +42,7 @@ SELECT pj_expect('pe_ev()', 'compiled') \gset
 SELECT count(*) FROM pe_t;
 COMMIT;
 
+\set ECHO none
 -- the key has the timing and the level as well as the operation: OR REPLACE
 -- keeps the trigger and so the function, in one session
 CREATE TABLE pe_k (id int);
@@ -53,16 +53,18 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_k BEFORE INSERT ON pe_k FOR EACH ROW EXECUTE FUNCTION pe_when();
+\set ECHO all
 BEGIN;
 INSERT INTO pe_k SELECT g FROM generate_series(1, 3) g;
 SELECT pj_expect('pe_when()', 'compiled') \gset
 CREATE OR REPLACE TRIGGER t_k AFTER INSERT ON pe_k FOR EACH ROW EXECUTE FUNCTION pe_when();
 INSERT INTO pe_k SELECT g FROM generate_series(4, 6) g;
 CREATE OR REPLACE TRIGGER t_k AFTER INSERT ON pe_k FOR EACH STATEMENT EXECUTE FUNCTION pe_when();
-SELECT pe_w('INSERT INTO pe_k VALUES (7)', 4);
+SELECT pt_w('INSERT INTO pe_k VALUES (7)', 4);
 COMMIT;
 SELECT pj_expect('pe_when()', 'compiled') \gset
 
+\set ECHO none
 -- a condition folds only through functions that are immutable and built in: a
 -- setting is read at each call
 CREATE TABLE pe_f (id int);
@@ -72,6 +74,7 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_f BEFORE INSERT ON pe_f FOR EACH ROW EXECUTE FUNCTION pe_fold();
+\set ECHO all
 BEGIN;
 SET LOCAL pe.flag = 'on';
 INSERT INTO pe_f SELECT g FROM generate_series(1, 3) g;
@@ -82,51 +85,45 @@ INSERT INTO pe_f SELECT g FROM generate_series(7, 8) g;
 COMMIT;
 SELECT pj_expect('pe_fold()', 'compiled') \gset
 
--- an arm that a call takes late: the entry looks again at its 1st, 2nd, 4th, 8th
--- waiting call, and compiles at the one that finds every expression planned:
--- both arms are taken by the 6th call, and the 8th waiting call is the 10th
-CREATE TABLE pe_r (id int, a int);
-CREATE FUNCTION pe_rare() RETURNS trigger LANGUAGE :pj_lang AS $$
+\set ECHO none
+-- an AND or OR is decided by an argument that ends its evaluation: the arm and
+-- the ELSE that an INSERT excludes are not waited for
+CREATE TABLE pe_a (id int, a int);
+CREATE FUNCTION pe_and() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN
-  IF NEW.a = 100 THEN RAISE NOTICE 'a %', NEW.id; END IF;
-  IF NEW.a = 200 THEN RAISE NOTICE 'b %', NEW.id; END IF;
+  IF TG_OP = 'UPDATE' AND NEW.a IS DISTINCT FROM OLD.a THEN RAISE NOTICE 'changed %', NEW.id; END IF;
+  IF TG_OP = 'INSERT' OR NEW.a > OLD.a THEN RAISE NOTICE 'up %', NEW.id; ELSE RAISE NOTICE 'down %', NEW.id; END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER t_r BEFORE INSERT ON pe_r FOR EACH ROW EXECUTE FUNCTION pe_rare();
+CREATE TRIGGER t_a BEFORE INSERT OR UPDATE ON pe_a FOR EACH ROW EXECUTE FUNCTION pe_and();
+\set ECHO all
 BEGIN;
-INSERT INTO pe_r SELECT g, CASE g WHEN 3 THEN 100 WHEN 6 THEN 200 ELSE g END FROM generate_series(1, 7) g;
-SELECT pj_expect('pe_rare()', 'waiting') \gset
-INSERT INTO pe_r SELECT g, g FROM generate_series(8, 10) g;
-SELECT pj_expect('pe_rare()', 'compiled') \gset
+INSERT INTO pe_a SELECT g, g FROM generate_series(1, 3) g;
+SELECT pj_expect('pe_and()', 'compiled') \gset
+UPDATE pe_a SET a = a + id - 2;
 COMMIT;
 
--- an arm that only another event takes: after the function is compiled for
--- INSERT, the first UPDATE leaves it waiting, and the entry looks again at
--- its 1st, 2nd and 4th call, not at a count that the earlier waiting ran up
-CREATE TABLE pe_u (id int, a int);
-CREATE FUNCTION pe_two() RETURNS trigger LANGUAGE :pj_lang AS $$
+\set ECHO none
+-- but only behind arguments that are decided too: one that raises, and a NULL,
+-- after which the evaluation goes on, keep the condition
+CREATE TABLE pe_o (a int);
+CREATE FUNCTION pe_ord() RETURNS trigger LANGUAGE :pj_lang AS $$
 BEGIN
-  IF TG_OP = 'UPDATE' THEN
-    IF NEW.a > OLD.a THEN RAISE NOTICE 'up %', NEW.id; ELSE RAISE NOTICE 'down %', NEW.id; END IF;
-  ELSE
-    IF NEW.a = 100 THEN RAISE NOTICE 'big %', NEW.id; END IF;
-    RAISE NOTICE 'new %', NEW.id;
-  END IF;
+  IF 10 / (NEW.a - 2) > 100 AND TG_OP = 'UPDATE' THEN NULL; END IF;
+  IF TG_OP IN ('x', NULL) AND 10 / (NEW.a - 3) > 100 THEN NULL; END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER t_u BEFORE INSERT OR UPDATE ON pe_u FOR EACH ROW EXECUTE FUNCTION pe_two();
+CREATE TRIGGER t_o BEFORE INSERT ON pe_o FOR EACH ROW EXECUTE FUNCTION pe_ord();
+\set ECHO all
 BEGIN;
-INSERT INTO pe_u SELECT g, CASE g WHEN 9 THEN 100 ELSE g END FROM generate_series(1, 17) g;
-SELECT pj_expect('pe_two()', 'compiled') \gset
-UPDATE pe_u SET a = a + 1 WHERE id = 1;
-SELECT pj_expect('pe_two()', 'waiting') \gset
-UPDATE pe_u SET a = a - 1 WHERE id = 2;
-UPDATE pe_u SET a = a - 1 WHERE id = 3;
-SELECT pj_expect('pe_two()', 'interpreted:replan') \gset
-UPDATE pe_u SET a = a + 1 WHERE id = 3;
-SELECT pj_expect('pe_two()', 'compiled') \gset
+INSERT INTO pe_o SELECT g FROM generate_series(4, 6) g;
+SELECT pj_expect('pe_ord()', 'compiled') \gset
 COMMIT;
+-- one each: after an error the transaction's calls are interpreted
+SELECT pt_try('INSERT INTO pe_o VALUES (2)', 1);
+SELECT pt_try('INSERT INTO pe_o VALUES (3)', 1);
 
+\set ECHO none
 -- a condition is folded only when it is made of the event and constants: a
 -- call that the row's values skip is never evaluated
 CREATE TABLE pe_z (id int);
@@ -136,6 +133,7 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE TRIGGER t_z BEFORE INSERT ON pe_z FOR EACH ROW EXECUTE FUNCTION pe_raise();
+\set ECHO all
 BEGIN;
 INSERT INTO pe_z SELECT g FROM generate_series(1, 3) g;
 SELECT pj_expect('pe_raise()', 'compiled') \gset
