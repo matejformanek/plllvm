@@ -176,6 +176,12 @@ extern void plllvm_pj_fors_close(struct PjCtx *ctx, int32 idx);
 extern Datum plllvm_pj_datum(struct PjCtx *ctx, int32 dno, Oid expected);
 extern void plllvm_pj_rec_init(struct PjCtx *ctx, int32 dno);
 
+/* the entry and the exit of a trigger function, and its end without RETURN */
+extern void plllvm_pj_trig_enter(struct PjCtx *ctx, FunctionCallInfo fcinfo);
+extern Datum plllvm_pj_trig_ret(struct PjCtx *ctx, FunctionCallInfo fcinfo,
+								Datum value, bool isnull);
+pg_noreturn extern void plllvm_pj_trig_no_return(void);
+
 /* a value for an INTO target, as plllvm_pj_sql_out() has them */
 typedef struct PjSqlOut
 {

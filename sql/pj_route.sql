@@ -90,15 +90,16 @@ SELECT pr_run('SELECT sum(pr_poly(g)) FROM generate_series(1, 10) g', 'declines=
 -- moves the epoch, so the route of the other one is made again once)
 CREATE TABLE pr_ta (a int);
 CREATE TABLE pr_tb (a int);
+CREATE TABLE pr_sink (a int);
 CREATE FUNCTION pr_trg() RETURNS trigger LANGUAGE plpgsql_jit AS $$
-BEGIN RETURN NEW; END $$;
+BEGIN INSERT INTO pr_sink VALUES (NEW.a); RETURN NEW; END $$;
 CREATE TRIGGER pr_trg_a BEFORE INSERT ON pr_ta FOR EACH ROW EXECUTE FUNCTION pr_trg();
 CREATE TRIGGER pr_trg_b BEFORE INSERT ON pr_tb FOR EACH ROW EXECUTE FUNCTION pr_trg();
 SELECT pr_run($$INSERT INTO pr_ta SELECT g FROM generate_series(1, 5) g;
                 INSERT INTO pr_tb SELECT g FROM generate_series(1, 5) g;
                 INSERT INTO pr_ta SELECT g FROM generate_series(1, 5) g;
                 INSERT INTO pr_tb SELECT g FROM generate_series(1, 5) g$$,
-              'declines=20 routed=17');
+              'declines=16 routed=12');
 
 -- one function, two input collations
 CREATE FUNCTION pr_coll(t text) RETURNS int LANGUAGE plpgsql_jit AS $$

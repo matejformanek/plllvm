@@ -140,6 +140,7 @@ typedef struct PjEmit
 
 #define PJ_INIT_TEXT "during statement block local variable initialization"
 #define PJ_EXIT_TEXT "while casting return value to function's return type"
+#define PJ_TRIG_EXIT_TEXT "during function exit"
 
 static HTAB *casts = NULL;
 
@@ -166,7 +167,7 @@ static PjFrame *frame_find(List *frames, const char *label, bool loop_only,
 static bool signature_polymorphic(PLpgSQL_function *func);
 static void env_init(PjEnv *env, PLpgSQL_function *func, PjHarvest *h);
 static bool record_param(PLpgSQL_function *func, const Param *p);
-static bool recfield_param(PLpgSQL_function *func, const Param *p);
+static bool datum_param(PLpgSQL_function *func, const Param *p);
 static void record_value(plllvm_ir *ir, int dno, Oid expected,
 						 const char **datum, const char **isnull);
 static bool param_check(plllvm_expr_env *env, const Param *p,
@@ -238,6 +239,8 @@ static void fors_close_crossed(PjEmit *em, PjFrame *target);
 static void emit_exit(PjEmit *em, PLpgSQL_stmt_exit *stmt);
 static void emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt);
 static void return_row(PjEmit *em, const char **datum);
+static void return_trigger(PjEmit *em, const char **datum, const char *isnull);
+static void return_trigger(PjEmit *em, const char **datum, const char *isnull);
 static void return_tuple(PjEmit *em, const char **datum, const char *isnull,
 						 Oid type);
 static void emit_raise(PjEmit *em, PLpgSQL_stmt_raise *stmt);
@@ -300,7 +303,7 @@ plllvm_pj_scope(PLpgSQL_function *func, PjScope *scope)
 
 	memset(scope, 0, sizeof(PjScope));
 
-	if (func->fn_is_trigger != PLPGSQL_NOT_TRIGGER ||
+	if (func->fn_is_trigger == PLPGSQL_EVENT_TRIGGER ||
 		func->fn_prokind != PROKIND_FUNCTION ||
 		func->fn_retset || signature_polymorphic(func) ||
 		(func->fn_retistuple && func->fn_retisdomain))
@@ -507,7 +510,9 @@ walk_stmt(PjScopeWalk *w, PLpgSQL_stmt *stmt)
 				{
 					PLpgSQL_var *var = arg_var(func, ret->retvarno);
 
-					if (var == NULL || bms_is_member(ret->retvarno, w->case_vars))
+					/* a variable is no row: PL/pgSQL raises that */
+					if (var == NULL || bms_is_member(ret->retvarno, w->case_vars) ||
+						func->fn_is_trigger == PLPGSQL_DML_TRIGGER)
 						return "datum:record";
 					scope_expr(w, ret, NULL, func->fn_rettype, -1);
 					((PjExpr *) llast(w->scope->exprs))->retvarno =
@@ -1035,13 +1040,15 @@ plllvm_pj_harvest(PLpgSQL_function *func, const PjScope *scope, PjHarvest *h)
 	 */
 	h->exit_pos = h->npos - 1;
 	memset(&h->pos[h->exit_pos], 0, sizeof(PjPos));
-	h->pos[h->exit_pos].text = PJ_EXIT_TEXT;
+	h->pos[h->exit_pos].text = func->fn_is_trigger == PLPGSQL_DML_TRIGGER ?
+		PJ_TRIG_EXIT_TEXT : PJ_EXIT_TEXT;
 	h->pos[h->exit_pos].expr = -1;
 	h->fori = list_copy(scope->fori);
 	h->rettype = func->fn_rettype;
 	h->func = func;
 	for (int dno = 0; dno < func->ndatums; dno++)
 		h->has_rec |= func->datums[dno]->dtype == PLPGSQL_DTYPE_REC;
+	h->trig = func->fn_is_trigger == PLPGSQL_DML_TRIGGER;
 	if (func->out_param_varno >= 0 &&
 		func->datums[func->out_param_varno]->dtype == PLPGSQL_DTYPE_ROW)
 		h->rowdesc = CreateTupleDescCopy(((PLpgSQL_row *)
@@ -1180,12 +1187,12 @@ harvest_sql(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 		PLpgSQL_datum *datum = func->datums[dno];
 
 		/* a record as a whole is not admitted as a parameter yet */
-		if (datum->dtype == PLPGSQL_DTYPE_RECFIELD)
+		if (datum->dtype == PLPGSQL_DTYPE_RECFIELD ||
+			datum->dtype == PLPGSQL_DTYPE_PROMISE)
 			continue;
 		if (pj_var(h, func, dno) == NULL)
 		{
-			if (datum->dtype == PLPGSQL_DTYPE_VAR ||
-				datum->dtype == PLPGSQL_DTYPE_PROMISE)
+			if (datum->dtype == PLPGSQL_DTYPE_VAR)
 				return psprintf("datum:%s",
 								((PLpgSQL_var *) datum)->datatype->typname);
 			return "datum:record";
@@ -1621,12 +1628,15 @@ record_param(PLpgSQL_function *func, const Param *p)
 		plllvm_pj_standin_datum(func->datums[p->paramid - 1]);
 }
 
-/* the field of a record, which exec_eval_datum() may raise for */
+/*
+ * The field of a record, which exec_eval_datum() may raise for, or a promise:
+ * what plllvm_pj_datum() reads in the middle of a tree of ours
+ */
 static bool
-recfield_param(PLpgSQL_function *func, const Param *p)
+datum_param(PLpgSQL_function *func, const Param *p)
 {
 	return record_param(func, p) &&
-		func->datums[p->paramid - 1]->dtype == PLPGSQL_DTYPE_RECFIELD;
+		func->datums[p->paramid - 1]->dtype != PLPGSQL_DTYPE_REC;
 }
 
 /*
@@ -1665,7 +1675,7 @@ param_check(plllvm_expr_env *base, const Param *p, StringInfo facts)
 
 	if (p->paramkind != PARAM_EXTERN)
 		return false;
-	if (!recfield_param(env->func, p))
+	if (!datum_param(env->func, p))
 	{
 		var = pj_var(env->h, env->func, p->paramid - 1);
 		if (var == NULL || var->datatype->typoid != p->paramtype ||
@@ -1684,7 +1694,7 @@ param_emit(plllvm_expr_env *base, plllvm_ir *ir, const Param *p,
 	const char *value;
 	const char *isnull;
 
-	if (recfield_param(env->func, p))
+	if (datum_param(env->func, p))
 		record_value(ir, p->paramid - 1, p->paramtype, &value, &isnull);
 	else
 	{
@@ -2365,14 +2375,24 @@ plllvm_pj_emit(PLpgSQL_function *func, PjHarvest *h, PjVariant *v)
 		}
 	}
 
+	/* NEW and OLD, from the event: the first thing a trigger function does */
+	if (h->trig)
+	{
+		plllvm_ir_declare(em.ir, "declare void @plllvm_pj_trig_enter(ptr, ptr)");
+		plllvm_ir_emit(em.ir, "call void @plllvm_pj_trig_enter(ptr %%ctx, ptr %%fcinfo)");
+	}
+
 	poll(&em, -1);
 	emit_stmt(&em, (PLpgSQL_stmt *) func->action);
 
 	if (em.open)
 	{
-		plllvm_ir_declare(em.ir, "declare void @plllvm_pj_no_return()");
+		const char *name = h->trig ? "plllvm_pj_trig_no_return" :
+			"plllvm_pj_no_return";
+
+		plllvm_ir_declare(em.ir, psprintf("declare void @%s()", name));
 		set_pos(&em, PJ_POS_NONE);
-		plllvm_ir_emit(em.ir, "call void @plllvm_pj_no_return()");
+		plllvm_ir_emit(em.ir, "call void @%s()", name);
 		plllvm_ir_emit(em.ir, "unreachable");
 	}
 
@@ -2862,7 +2882,10 @@ may_raise(Node *node, void *context)
 	switch (nodeTag(node))
 	{
 		case T_Param:
-			if (recfield_param((PLpgSQL_function *) context, (Param *) node))
+			/* a field is looked up, a promise is not */
+			if (datum_param((PLpgSQL_function *) context, (Param *) node) &&
+				((PLpgSQL_function *) context)->datums[((Param *) node)->paramid - 1]->dtype ==
+				PLPGSQL_DTYPE_RECFIELD)
 				return true;
 			break;
 		case T_Const:
@@ -3216,7 +3239,8 @@ emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt)
 			 em->func->datums[stmt->retvarno]->dtype == PLPGSQL_DTYPE_REC)
 	{
 		record_value(ir, stmt->retvarno, InvalidOid, &datum, &isnull);
-		return_tuple(em, &datum, isnull, RECORDOID);
+		if (!em->h->trig)
+			return_tuple(em, &datum, isnull, RECORDOID);
 	}
 	else if (stmt->retvarno >= 0)
 		expr_value(em, stmt, &datum, &isnull);
@@ -3225,7 +3249,7 @@ emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt)
 		const PjExpr *pe = list_nth(em->h->exprs, em->next_expr);
 
 		expr_value(em, stmt->expr, &datum, &isnull);
-		if (pe->ret_tuple && pe->h1 == PJ_H1_READY)
+		if (pe->ret_tuple && pe->h1 == PJ_H1_READY && !em->h->trig)
 			return_tuple(em, &datum, isnull, pe->type);
 	}
 	else if (em->func->fn_rettype != VOIDOID)
@@ -3233,12 +3257,40 @@ emit_return(PjEmit *em, PLpgSQL_stmt_return *stmt)
 	em->in_return = false;
 	fors_close_crossed(em, NULL);
 
+	/*
+	 * A trigger's value is the tuple the trigger returns, formed after the
+	 * loops are closed: the null flag of the context is not the value's by
+	 * then, so it travels as an argument
+	 */
+	if (em->h->trig)
+	{
+		return_trigger(em, &datum, isnull);
+		isnull = "false";
+	}
+
 	at = field_ptr(ir, "%fcinfo", offsetof(FunctionCallInfoBaseData, isnull));
 	z = plllvm_ir_tmp(ir);
 	plllvm_ir_emit(ir, "%s = zext i1 %s to i8", z, isnull);
 	plllvm_ir_emit(ir, "store i8 %s, ptr %s", z, at);
 	plllvm_ir_emit(ir, "ret i64 %s", datum);
 	em->open = false;
+}
+
+/*
+ * The result of a trigger function, as plpgsql_exec_trigger() returns it.  What
+ * fails there is no expression: the position is the exit of the function.
+ */
+static void
+return_trigger(PjEmit *em, const char **datum, const char *isnull)
+{
+	plllvm_ir  *ir = em->ir;
+	const char *result = plllvm_ir_tmp(ir);
+
+	set_pos(em, em->h->exit_pos);
+	plllvm_ir_declare(ir, "declare i64 @plllvm_pj_trig_ret(ptr, ptr, i64, i1)");
+	plllvm_ir_emit(ir, "%s = call i64 @plllvm_pj_trig_ret(ptr %%ctx, ptr %%fcinfo, i64 %s, i1 %s)",
+				   result, *datum, isnull);
+	*datum = result;
 }
 
 /*

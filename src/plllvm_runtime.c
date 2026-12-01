@@ -81,6 +81,9 @@ const plllvm_host_symbol plllvm_host_symbols[] =
 	{"plllvm_pj_fors_close", (void *) plllvm_pj_fors_close},
 	{"plllvm_pj_datum", (void *) plllvm_pj_datum},
 	{"plllvm_pj_rec_init", (void *) plllvm_pj_rec_init},
+	{"plllvm_pj_trig_enter", (void *) plllvm_pj_trig_enter},
+	{"plllvm_pj_trig_ret", (void *) plllvm_pj_trig_ret},
+	{"plllvm_pj_trig_no_return", (void *) plllvm_pj_trig_no_return},
 	{"plllvm_keep", (void *) plllvm_keep},
 	{"plllvm_scratch_reset", (void *) plllvm_scratch_reset},
 	{"plllvm_rt_site_call", (void *) plllvm_rt_site_call},
@@ -191,6 +194,15 @@ plllvm_pj_no_return(void)
 	ereport_domain(ERROR, PG_TEXTDOMAIN("plpgsql"),
 				   (errcode(ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT),
 					errmsg("control reached end of function without RETURN")));
+}
+
+/* the end of a trigger function with no RETURN (plpgsql_exec_trigger) */
+void
+plllvm_pj_trig_no_return(void)
+{
+	ereport_domain(ERROR, PG_TEXTDOMAIN("plpgsql"),
+				   (errcode(ERRCODE_S_R_E_FUNCTION_EXECUTED_NO_RETURN_STATEMENT),
+					errmsg("control reached end of trigger procedure without RETURN")));
 }
 
 /* the NOT NULL check of an assignment (exec_assign_value) */

@@ -84,6 +84,7 @@ typedef struct plllvm_pj_info
 	char	   *symbol;			/* of the resident code, or NULL */
 } plllvm_pj_info;
 
+struct Trigger;
 struct PjVariant;
 struct PjHarvest;
 struct PjLevel;
@@ -372,6 +373,7 @@ typedef struct PjHarvest
 								 * made again, a table that is locked */
 	struct PLpgSQL_function *func;
 	bool		has_rec;		/* true, when a datum of it is a record */
+	bool		trig;			/* a DML trigger function */
 	List	   *fori;
 	int			exit_pos;		/* of the conversion of a composite result */
 	Oid			rettype;		/* of the function */
@@ -428,6 +430,7 @@ extern void plllvm_pj_list_hook(ParamListInfo li,
 								struct PLpgSQL_expr *expr);
 extern void plllvm_pj_rec_store(PjCtx *ctx, int dno, HeapTuple tup,
 								TupleDesc desc, uint64 *prev_id);
+extern const char *plllvm_pj_trig_reason(const struct Trigger *trigger);
 
 /* plllvm_plpgsql.c */
 extern struct PLpgSQL_plugin *plllvm_pj_plugin(void);

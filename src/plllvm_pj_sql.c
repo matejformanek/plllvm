@@ -678,6 +678,13 @@ plllvm_pj_sql_harvest(PLpgSQL_function *func, PjHarvest *h, PjExpr *pe)
 	sql->has_view = facts.has_view;
 
 	sql->writes = facts.writes || sql_cmd_writes(psrc);
+
+	/*
+	 * A statement that writes, in a trigger function, walks what it writes at
+	 * each row: it waits for the plan of its own (T3)
+	 */
+	if (sql->writes && func->fn_is_trigger == PLPGSQL_DML_TRIGGER)
+		return "trigger:dml";
 	sql->nfuncs = list_length(facts.funcs);
 	sql->funcs = palloc_array(Oid, Max(sql->nfuncs, 1));
 	sql->volatility = palloc_array(char, Max(sql->nfuncs, 1));

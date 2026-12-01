@@ -221,6 +221,7 @@ static pg_noinline void route_verify(FunctionCallInfo fcinfo, PjEntry *e);
 static inline PjRouteKey route_key(FunctionCallInfo fcinfo);
 static void route_fill(PLpgSQL_function *func, PjEntry *e, bool fresh);
 static bool decline_static(PLpgSQL_function *func, PjEntry *e);
+static bool decline_trigger(FunctionCallInfo fcinfo, PjEntry *e);
 static PjEntry *entry_get(PLpgSQL_function *func);
 static void entry_reset_callback(void *arg);
 static Datum fall_back(FunctionCallInfo fcinfo, PjEntry *e, const char *path);
@@ -340,7 +341,7 @@ slow(FunctionCallInfo fcinfo)
 	switch (e->state)
 	{
 		case PJ_NEW:
-			if (decline_static(func, e))
+			if (decline_static(func, e) || decline_trigger(fcinfo, e))
 			{
 				plllvm_pj_count.declines++;
 				route_fill(func, e, fresh);
@@ -490,6 +491,24 @@ decline_static(PLpgSQL_function *func, PjEntry *e)
 	MemoryContextDelete(tmp);
 
 	return scope.reason != NULL;
+}
+
+/*
+ * Decline at the first call a trigger that the definition puts out of scope:
+ * what the trigger is, not what the function is
+ */
+static bool
+decline_trigger(FunctionCallInfo fcinfo, PjEntry *e)
+{
+	const char *reason;
+
+	if (!CALLED_AS_TRIGGER(fcinfo))
+		return false;
+	reason = plllvm_pj_trig_reason(((TriggerData *) fcinfo->context)->tg_trigger);
+	if (reason == NULL)
+		return false;
+	decline_idle(e, psprintf("trigger:%s", reason));
+	return true;
 }
 
 /*
@@ -1021,6 +1040,14 @@ run_compiled(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e)
 		}
 	}
 
+	/*
+	 * CREATE OR REPLACE TRIGGER keeps the OID and so the function: the
+	 * definition may have a transition table now
+	 */
+	if (h->trig &&
+		plllvm_pj_trig_reason(((TriggerData *) fcinfo->context)->tg_trigger) != NULL)
+		return fall_back(fcinfo, e, "interpreted:transition table");
+
 	if (!plllvm_pj_guards_ok(h, true))
 	{
 		plllvm_pj_count.guard_misses++;
@@ -1146,7 +1173,20 @@ run(PLpgSQL_function *func, FunctionCallInfo fcinfo, PjEntry *e, PjVariant *v)
 
 		/* the result lives in memory of the code's own */
 		MemoryContextSwitchTo(entry_cxt);
-		if (ctx.deopt == 0 && !fcinfo->isnull && !func->fn_retbyval)
+		if (ctx.deopt == 0 && e->harvest->trig)
+		{
+			/*
+			 * a tuple, or none: the one that came in is not copied, as
+			 * plpgsql_exec_trigger() does not
+			 */
+			TriggerData *trigdata = (TriggerData *) fcinfo->context;
+			HeapTuple	rettup = (HeapTuple) DatumGetPointer(retval);
+
+			if (rettup != NULL && rettup != trigdata->tg_trigtuple &&
+				rettup != trigdata->tg_newtuple)
+				retval = PointerGetDatum(heap_copytuple(rettup));
+		}
+		else if (ctx.deopt == 0 && !fcinfo->isnull && !func->fn_retbyval)
 			retval = datumCopy(retval, false, func->fn_rettyplen);
 
 		/*
