@@ -523,7 +523,13 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
     that waits is looked at again at its 1st, 2nd, 4th, 8th waiting call and
     so on, and at every 1,024th after that, and the count starts again when
     it is translated.
-  * Not in scope: an assignment to a record or a field of one, `SELECT INTO` a
+  * An assignment to a field of a record declared `record` (`NEW.f := e`, a
+    field of the record of a `FOR` loop) is compiled: the value is cast to
+    the type of the field by `plllvm_pj_rec_setfield()` (domain checks
+    included, since the cast is the one PL/pgSQL builds) and stored by
+    `exec_assign_value()`, whose copy of it makes the value the record's own.
+    A record of a named type and a system column decline.
+  * Not in scope: an assignment to a record as a whole, `SELECT INTO` a
     record, record arguments, a record with a default and a record as the result
     of a scalar function (all `datum:record`).
   * A function whose tables are truncated and analysed before every call (a

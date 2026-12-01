@@ -110,7 +110,7 @@ which a loaded machine does not reach.
 --mode trig writes trigger functions over the statements of sql (those that
 only read: a statement that writes declines in a trigger function), with
 TG_OP, TG_WHEN, TG_LEVEL, the arguments and the fields of NEW and OLD among
-them, in IF, ELSIF and CASE arms that an event excludes.  The table's trigger
+them (and assignments to a field of NEW), in IF, ELSIF and CASE arms that an event excludes.  The table's trigger
 is replaced between the statements that fire it (CREATE OR REPLACE TRIGGER
 keeps the function): another timing, level and set of operations, so that one
 function runs as several variants, and the statements are INSERT, UPDATE,
@@ -2703,7 +2703,8 @@ class TrigProgram(SqlProgram):
             "IF OLD.k > %d THEN h := h - OLD.k; END IF;" % r.randint(0, 9),
             "h := h + n * %d + coalesce(NEW.k, 0);" % r.randint(2, 9),
             "IF h / (n - %d) > 0 THEN h := h + 1; END IF;" % r.choice([3, 13, 14]),
-            "IF NEW.k < OLD.k THEN RETURN NULL; ELSIF h > %d THEN h := 0; END IF;" % r.randint(0, 20)])
+            "IF NEW.k < OLD.k THEN RETURN NULL; ELSIF h > %d THEN h := 0; END IF;" % r.randint(0, 20),
+            "NEW.k := coalesce(NEW.k, 0) + %d;" % r.randint(1, 9)])
 
     def tstmt(self):
         return self.rng.choice([
@@ -2711,6 +2712,9 @@ class TrigProgram(SqlProgram):
             "IF TG_OP = 'UPDATE' THEN r := r || 'u' || coalesce(OLD.k::text, '-'); "
             "ELSIF TG_OP = 'DELETE' THEN r := r || 'd'; ELSE r := r || 'i'; END IF;",
             "IF TG_WHEN = 'BEFORE' THEN r := r || 'b'; ELSE r := r || 'a'; END IF;",
+            "NEW.v := coalesce(NEW.v, '-') || TG_OP || r;",
+            "IF TG_OP <> 'DELETE' THEN NEW.k := coalesce(NEW.k, 0) + length(r); END IF;",
+            "NEW.v := NULL;",
             "IF TG_LEVEL = 'ROW' AND TG_OP <> 'DELETE' THEN r := r || coalesce(NEW.v, '-'); END IF;",
             "SELECT count(*)::int INTO ix FROM sq_t WHERE a <= coalesce(NEW.k, OLD.k, 0) % 9 "
             "AND b <> TG_OP; r := r || ix;",
