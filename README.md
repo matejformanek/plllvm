@@ -31,7 +31,7 @@ SELECT add1(41);
 ## Install
 
 ```
-make PG_CONFIG=/path/to/pg_config [LLVM=/opt/homebrew/opt/llvm@22]
+make PG_CONFIG=/path/to/pg_config PG_SRC=/path/to/that/server's/source [LLVM=/opt/homebrew/opt/llvm@22]
 make PG_CONFIG=/path/to/pg_config install
 ```
 
@@ -39,16 +39,28 @@ make PG_CONFIG=/path/to/pg_config install
 same shared `libLLVM` as the server's `llvmjit`. `install` also writes
 `plllvm/build-info.txt` (git head and checksums of the installed files).
 
-The build also compiles `plllvm/plllvm_backend.bc`, the bitcode of the
-server's own `int.c`, `int8.c` and `float.c`, from the server's source
-(`PG_SRC`, default the workspace's `code/`). The source must be that of the
-installed server: its version and catalog version, and these three files as
-`PG_PIN` pins them by sha256, in a git tree or a tarball. The bitcode is used
-with `plllvm.ops = backend` (below). Where it cannot be built, `make` prints
-one line with the reason and goes on; with `plllvm.ops = backend` the operators
-then call the server's functions as they are, slower than inlined, and
-`plllvm_session_info().backend_bc` says so. `PLLLVM_BACKEND_BC=none` asks for
-that.
+The operators of compiled code (`+`, `*`, the casts and comparisons of
+`int4`, `int8` and `float8`) are the server's own functions, `int4pl`,
+`float8mul` and the like. The build compiles `plllvm/plllvm_backend.bc`, the
+bitcode of the server's `int.c`, `int8.c` and `float.c`, from the server's
+source (`PG_SRC`, default the workspace's `code/`), and a compile inlines it.
+The source must be that of the installed server: its version and catalog
+version, and these three files as `PG_PIN` pins them by sha256, in a git tree
+or a tarball. Where it cannot be built, `make` stops with the reason.
+
+* Without the source, `make PLLLVM_BACKEND_BC=none` and `make install` build
+  without the bitcode: the operators then call the server's functions as
+  they are, with the same results, errors and SQLSTATEs, but 1.7 to 5.4 times
+  slower in arithmetic loops. The choice is remembered in
+  `src/plllvm_backend.choice` until `make clean`; `PLLLVM_BACKEND_BC=bitcode`
+  asks for the bitcode again.
+* After a minor upgrade of the server, the installed bitcode no longer
+  matches: each backend that uses LLVM then says so in a `WARNING` and runs
+  the server's functions as they are, until plllvm is rebuilt with a new
+  `PG_PIN`. `plllvm.backend_bc_path = 'none'` acknowledges it (a `LOG` line).
+* Upgrading from builds that had `plllvm.ops`: the setting is gone. Remove it
+  from `postgresql.conf`, `ALTER DATABASE` and `ALTER ROLE` entries: a leftover
+  gives a `WARNING` at every `LOAD`, and `SET` an error.
 
 `CREATE EXTENSION plllvm` needs a superuser. There is no upgrade script
 yet: to move to a new version, `DROP EXTENSION plllvm CASCADE` and create it
@@ -299,9 +311,8 @@ a wrong value.
 | `plllvm.max_resident_compiles` | int 1–1000000 | 2000 | superuser | compiles resident in a session, for PL/LLVM functions and for `plpgsql_jit` functions each; the next PL/LLVM compile fails with SQLSTATE 53400, a `plpgsql_jit` function stays in PL/pgSQL (`capped`) |
 | `plllvm.max_ir_instructions` | int, 0 = no limit | 100000 | superuser | largest body accepted (SQLSTATE 54000) |
 | `plllvm.dump_ir` | bool | off | superuser | log the optimized IR of every compile |
-| `plllvm.types_bc_path` | string | empty | superuser | the `plllvm_types.bc` to use; empty means `plllvm/plllvm_types.bc` next to the library (`plllvm_types_backend.bc` with `plllvm.ops = backend`); read once per session |
-| `plllvm.ops` | `copies`, `backend` | copies | superuser | what the operators of compiled code are: `copies`, plllvm's own bodies, or `backend`, the server's own `int4pl`, `float8mul` and the like, inlined from `plllvm_backend.bc`; read once per session. `plllvm_session_info().backend_bc` tells what a session got |
-| `plllvm.backend_bc_path` | string | empty | superuser | the `plllvm_backend.bc` to use with `plllvm.ops = backend`; empty means `plllvm/plllvm_backend.bc` next to the library, `none` no bitcode; read once per session |
+| `plllvm.types_bc_path` | string | empty | superuser | the `plllvm_types.bc` to use; empty means `plllvm/plllvm_types.bc` next to the library ; read once per session |
+| `plllvm.backend_bc_path` | string | empty | superuser | the `plllvm_backend.bc` of the server's operators; empty means `plllvm/plllvm_backend.bc` next to the library, `none` no bitcode; read once per session |
 | `plllvm.expr_jit` | bool | off | superuser | expression JIT in PL/pgSQL functions (above); turning it off stops new expressions, code already installed runs until the transaction ends |
 | `plllvm.expr_opt_level` | int 0–3 | 2 | superuser | LLVM optimization level of compiled expressions |
 | `plllvm.plpgsql_jit` | bool | on | superuser | the handler of `LANGUAGE plpgsql_jit` (above); off sends every call to PL/pgSQL |
@@ -312,17 +323,22 @@ a wrong value.
 | `plllvm.regress_test_mode` | bool | off | any user | reduce volatile output (times, addresses) in regression tests |
 | `plllvm.debug_inject` | `none`, `llvm_fatal`, `bad_alloc`, `translate_cancel`, `foreign_plugin`, `pj_bad_signature`, `pj_bad_cast_repr`, `pj_sql_replan`, `pj_verify_route` | none | superuser | tests only: raise that LLVM error in the next compile, which ends the session with FATAL (the first two); cancel every translation of a `plpgsql_jit` function; behave as if another PL/pgSQL plugin were loaded; emit a wrong entry point or cast for the translation; reset every plan before each SQL statement of compiled code, so that SPI analyses it again; in a build with assertions, check every call that went to PL/pgSQL by a route or without looking at the function against the slow identification of its entry (no effect otherwise) |
 
-`plllvm.ops = backend` links a stamped bitcode only if it is for this server
-(`server_version_num`), this LLVM and this library's fmgr layout; a file that
-is missing, stale, truncated or not bitcode is refused, with the reason in
-`plllvm_session_info().backend_bc` and one `LOG` line, and the operators then
-call the server's functions as they are: the same results, errors and
-SQLSTATEs. `SHOW plllvm.ops` is the setting, which a session reads at its first
-use of LLVM: `backend_bc` is what its operators are. A body may not define a name of the bitcode (`errfinish`,
-`errcode`, `float_overflow_error_ext`, `int4pl`, ...) unless the definition is
-`internal`; the same body is accepted with `plllvm.ops = copies`.
+A session links the stamped bitcode only if it is for this server
+(`server_version_num`), this LLVM, this target and this library's fmgr layout.
+A file that is stale, truncated or not bitcode, one that loads only some of the
+38 operators, and a missing one in a build that made it are reported once per
+backend at `WARNING`, with the reason in `plllvm_session_info().backend_bc`;
+`plllvm.backend_bc_path = 'none'` and a build with `PLLLVM_BACKEND_BC=none`
+give a `LOG` line. The operators then call the server's functions as they are:
+the same results, errors and SQLSTATEs. A session reads it at its first use of
+LLVM: `backend_bc` is what its operators are. A body may not define a name of
+the bitcode (`errfinish`, `errcode`, `float_overflow_error_ext`, `int4pl`, ...)
+unless the definition is `internal`, where there is bitcode.
 
-Compile time in backend mode is reported as `init_ms` of
+A full load that is not inlined to the end (an operator left as a call after
+optimization) gives no warning; `check-pj-ir` finds it.
+
+Compile time with the bitcode is reported as `init_ms` of
 `plllvm_session_info()` (once per session, with reading, checking and curating
 the file) and `link_ms` of `plllvm_code_cache()` (per module, with linking the
 curated module), next to `optimize_ms` and `emit_ms`; benchmarks of backend
@@ -459,7 +475,7 @@ make stage cluster-start installcheck doctor cluster-stop
 | `check-host-api` | checks that `docs/host-api.ll` declares the whole host API (part of `installcheck`) |
 | `installcheck-discard` | call-site and cache tests under `debug_discard_caches=1` |
 | `installcheck-opt` | the kernel tests at `plllvm.opt_level` 0 and 3 |
-| `installcheck-ops` | the operator tests (`plllvm_ops`, `expr_ops`, `pj_ops`) with `plllvm.ops = backend` at each opt level 0, 2 and 3, with the bitcode and with `plllvm.backend_bc_path = none`; each run ends with `plllvm_ops_state`, which fails if the session did not run the operators it was asked for |
+| `installcheck-ops` | the operator tests (`plllvm_ops`, `expr_ops`, `pj_ops`) at each opt level 0, 2 and 3, with the bitcode and with `plllvm.backend_bc_path = none`; each run ends with `plllvm_ops_state`, which fails if the session did not run the operators it was asked for |
 | `check-backend-mutation PLLLVM_PORT=<port>` | the bitcode of an `int.c` whose `int4mul` does not check for overflow must fail `plllvm_ops`, `expr_ops` and `pj_ops`, the real one must pass them; throwaway cluster only |
 | `installcheck-hazard PLLLVM_PORT=<port>` | tests that crash the server if their fix regresses, among them `pj_hazard` (plans, a function and the options of translation changed under a recursion of compiled calls); throwaway cluster only |
 | `installcheck-plpgsql PLLLVM_PORT=<port>` | PostgreSQL's PL/pgSQL tests without plllvm, then with it loaded and `plllvm.expr_jit` off, on, and on with `plllvm.expr_eager`; every output must match the first. `PG_SRC` and `PG_BUILD` are the server's source and build tree (the workspace's `code/` and `code/build-jit`) |
@@ -471,15 +487,17 @@ make stage cluster-start installcheck doctor cluster-stop
 | `fuzz-pj PLLLVM_PORT=<port> N=<n> NREC=<m> NELEM=<e> NSQL=<q> SEED=<s>` | `tools/pj_fuzz.py`: `N` generated functions, `NREC` recursive ones, `NELEM` of element reads and stores of arrays and `NSQL` of `PERFORM`, `SELECT INTO` and statements for SPI, `NDML` of statements that write, with DDL between the calls, run as `plpgsql` and as `plpgsql_jit` at opt level 0 and 2, values, SQLSTATEs, messages and CONTEXT compared, with role switches and `REVOKE` inside transactions; the classes of a difference are in the script's docstring; reported by seed with its program in `results-fuzz/`; not part of `verify` |
 | `check-oracle PLLLVM_PORT=<port>` | fails unless the server has assertions (`debug_assertions`), without which `plllvm.debug_inject = pj_verify_route` checks nothing; a prerequisite of `installcheck-pj`, `installcheck-pj-once` and `fuzz-pj`, which therefore need a server with assertions, not the perf profile; in `verify` |
 | `check-pj-fuzz` | the classes of the fuzzer on two programs of known shape (seed 22:745 stale-privilege, 21:597 frame-mix, 33:129 history: a refused call replaced by an erroring one), a check that a wrong value is not a mix, and 150 programs of element reads and stores at opt level 0 and 2, which must compile without the executor, and deopt; in `verify` |
-| `check-pj-ir PLLLVM_PORT=<port>` | `tools/pj_ircheck.py`: the optimized IR of `loop`, `is_prime`, `fib`, `mandelbrot`, `nbody` and `spectralnorm` against the hand-written kernels: no local slot, and in the innermost loop no call but the poll (and, in the array kernels, the slow functions of an element, which are as cold as the poll; so are the error reports of the server's operator functions); in `verify`. `OPS_PGOPTIONS='-c plllvm.ops=backend' OPS_EXPECT=1` runs it with the server's operators, which must be `plllvm: 38/38` with no call of one and no local slot left. `OPS_PGOPTIONS` also reaches `fuzz-pj` and `check-pj-fuzz` |
+| `check-pj-ir PLLLVM_PORT=<port>` | `tools/pj_ircheck.py`: the optimized IR of `loop`, `is_prime`, `fib`, `mandelbrot`, `nbody` and `spectralnorm` against the hand-written kernels: no local slot, and in the innermost loop no call but the poll (and, in the array kernels, the slow functions of an element, which are as cold as the poll; so are the error reports of the server's operator functions); in `verify`. The operators must be `plllvm: 38/38`, with no call of one and no local slot left; it is skipped in a build without the bitcode. `OPS_PGOPTIONS` reaches `fuzz-pj` and `check-pj-fuzz` |
 | `verify PLLLVM_PORT=<port>` | every suite of a PR in order, with the commit and the exit code of each in `results-verify.log` |
 | `kernels`, `check-kernels` | compile `examples/kernels/src/*.c` to IR with the install-perf headers; check the committed `.ll` files are current |
 | `pgindent` | format the C sources (`docs/style.md`) |
 
 The layout of the sources is in `docs/architecture.md`.
 
-Built and tested only with PostgreSQL 20devel (`9510a826e4a`), LLVM 22.1.8,
-macOS 26 arm64 (`PG_PIN`). The server must be built with LLVM.
+Built and tested with PostgreSQL 20devel (`9510a826e4a`), LLVM 22.1.8: on
+macOS 26 arm64 (`make verify`, `PG_PIN`) and on Linux x86-64 (Ubuntu 22.04,
+LLVM 22 from apt, `LLVM=/usr/lib/llvm-22`; the suites without `doctor` and
+`pgindent`, which are macOS only). The server must be built with LLVM.
 
 ## Licence
 
