@@ -79,8 +79,8 @@ typedef struct plllvm_jit_module
 	int			helpers_linked; /* host helper definitions pulled in */
 	int			cfi_left;		/* calls of plllvm_cfi after optimisation */
 	int			be_calls_left;	/* calls of the server's operator functions
-								 * and local slots after optimisation, -1 with
-								 * the copies */
+								 * and local slots after optimisation, -1
+								 * until counted */
 	int			allocas_left;
 	double		parse_bc_ms;
 	double		parse_ms;

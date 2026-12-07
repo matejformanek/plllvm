@@ -3,8 +3,6 @@
 --
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
--- the default file is the one of the copies
-SET plllvm.ops = copies;
 
 \getenv abs_builddir PG_ABS_BUILDDIR
 \set stale :abs_builddir '/src/plllvm_types_stale.bc'

@@ -58,6 +58,11 @@
 #include "plllvm.h"
 #include "plllvm_jit.h"
 
+/* 1 when the build made plllvm_backend.bc, 0 for PLLLVM_BACKEND_BC=none */
+#ifndef PLLLVM_BACKEND_EXPECTED
+#error "PLLLVM_BACKEND_EXPECTED is set by the Makefile"
+#endif
+
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
 #include <llvm-c/BitWriter.h>
@@ -96,13 +101,14 @@ static struct
 	LLVMOrcLLJITRef jit;
 	double		init_ms;
 
-	/* the operators of plllvm.ops = backend (see backend_load()) */
+	/* the operators: the server's own functions (see backend_load()) */
 	char	  **entries;		/* the server functions the helpers call */
-	int			nentries;		/* 0: the operators are the copies */
+	int			nentries;
 	char	   *attr_cpu;		/* target attributes of plllvm_attr_template */
 	char	   *attr_features;
 	LLVMMemoryBufferRef backend_bc; /* curated bitcode, or NULL */
 	char	   *backend_state;	/* plllvm_session_info().backend_bc */
+	bool		backend_warn;	/* the state is reported at WARNING */
 	List	   *reserved;		/* names of the curated module */
 }			session;
 
@@ -279,9 +285,7 @@ plllvm_jit_session_ensure(void)
 											   "plllvm - jit context",
 											   ALLOCSET_DEFAULT_SIZES);
 
-	bc_locate(path, plllvm_types_bc_path,
-			  plllvm_ops == PLLLVM_OPS_BACKEND ?
-			  "plllvm/plllvm_types_backend.bc" : "plllvm/plllvm_types.bc");
+	bc_locate(path, plllvm_types_bc_path, "plllvm/plllvm_types.bc");
 
 	/* LLVM would read a FIFO or a device forever, and uninterruptibly */
 	if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
@@ -334,11 +338,8 @@ plllvm_jit_session_ensure(void)
 
 		if (parse_failed || incompatible != NULL || jit_error != NULL)
 			LLVMDisposeMemoryBuffer(session.types_bc);
-		else if (session.nentries > 0)
+		else
 			backend_load(major);
-		else if (plllvm_ops == PLLLVM_OPS_BACKEND)
-			session.backend_state = MemoryContextStrdup(plllvm_jit_cxt,
-														"refused: the types file has no operator manifest");
 	}
 
 	plllvm_leave_fatal_on_oom();
@@ -379,11 +380,21 @@ plllvm_jit_session_ensure(void)
 	oldcxt = MemoryContextSwitchTo(plllvm_jit_cxt);
 	session.llvm_version = psprintf("%u.%u.%u", major, minor, patch);
 	session.types_bc_path = pstrdup(path);
-	if (session.backend_state == NULL)
-		session.backend_state = pstrdup("off: the operators are the copies");
 	MemoryContextSwitchTo(oldcxt);
 
-	if (plllvm_ops == PLLLVM_OPS_BACKEND && session.backend_bc == NULL)
+	/*
+	 * Said once per backend: a WARNING when the operators are not all
+	 * inlined although they should be, a LOG when none was asked for.
+	 */
+	if (session.backend_warn && session.backend_bc != NULL)
+		ereport(WARNING,
+				(errmsg("plllvm: not every operator is inlined, %s",
+						session.backend_state)));
+	else if (session.backend_warn)
+		ereport(WARNING,
+				(errmsg("plllvm: the operators call the server's own functions, %s",
+						session.backend_state)));
+	else if (session.backend_bc == NULL)
 		ereport(LOG,
 				(errmsg("plllvm: the operators call the server's own functions, %s",
 						session.backend_state)));
@@ -1257,9 +1268,9 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
 }
 
 /*
- * The server's own operator functions (plllvm.ops = backend).
+ * The server's own operator functions.
  *
- * plllvm_types_backend.bc has the helpers call int4pl() and the like, and
+ * plllvm_types.bc has the helpers call int4pl() and the like, and
  * lists those functions in plllvm_types_backend_entries[].  Once per session,
  * backend_load() reads plllvm_backend.bc, the bitcode of the server's int.c,
  * int8.c and float.c, checks its stamp and curates it in memory into what a
@@ -1269,7 +1280,10 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
  * module, the entries stay declarations and call the server's own functions.
  *
  * The state, with the reason when no module is linked, is kept for
- * plllvm_session_info(); it is never an ERROR.
+ * plllvm_session_info(); it is never an ERROR.  A refused or partly loaded
+ * module, and a missing one that the build expected, are reported once per
+ * backend at WARNING (PLLLVM_BACKEND_EXPECTED is the Makefile's remembered
+ * choice, PLLLVM_BACKEND_BC=none gives 0).
  */
 
 /* the constants of the stamp, read by backend_load() */
@@ -1291,8 +1305,8 @@ entry_name(const char *name)
 
 /*
  * Read the entries and the target attributes of plllvm_attr_template from
- * the types module.  A file of the copies has no entries.  Returns NULL, or an
- * errdetail when the manifest is there and is not a list of functions.
+ * the types module.  Returns NULL, or an errdetail when the manifest is not
+ * there or is not a list of functions.
  */
 #define BACKEND_MAX_ENTRIES 1024
 #define BAD_MANIFEST "The file's list of operator functions is not a list of functions."
@@ -1308,7 +1322,7 @@ backend_manifest(LLVMModuleRef mod)
 	int			n;
 
 	if (global == NULL)
-		return NULL;
+		return pstrdup("The file has no list of operator functions.");
 	list = bc_array(mod, "plllvm_types_backend_entries", 1, BACKEND_MAX_ENTRIES);
 	if (list == NULL)
 		return pstrdup(BAD_MANIFEST);
@@ -1591,16 +1605,20 @@ backend_load(unsigned llvm_major)
 	int			n = -1;
 	int			read_result;
 
-	if (plllvm_ops != PLLLVM_OPS_BACKEND)
-		state = pstrdup("none: plllvm.ops is not backend");
-	else if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
+	if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
 		state = pstrdup("none: plllvm.backend_bc_path is none");
 	else
 		bc_locate(path, plllvm_backend_bc_path, "plllvm/plllvm_backend.bc");
 
 	if (state == NULL && stat(path, &st) != 0)
-		state = explicit ? psprintf("refused: could not read the file, %s", strerror(errno)) :
-			pstrdup("none: no plllvm_backend.bc is installed");
+	{
+		if (explicit)
+			state = psprintf("refused: could not read the file, %s", strerror(errno));
+		else if (PLLLVM_BACKEND_EXPECTED)
+			state = pstrdup("refused: plllvm_backend.bc is missing from the installation");
+		else
+			state = pstrdup("none: built with PLLLVM_BACKEND_BC=none");
+	}
 	/* LLVM would read a FIFO or a device forever */
 	else if (state == NULL && !S_ISREG(st.st_mode))
 		state = pstrdup("refused: the file is not a regular file");
@@ -1672,6 +1690,8 @@ backend_load(unsigned llvm_major)
 	}
 
 	session.backend_state = MemoryContextStrdup(plllvm_jit_cxt, state);
+	session.backend_warn = strncmp(state, "none:", 5) != 0 &&
+		(session.backend_bc == NULL || n < session.nentries);
 }
 
 /*
@@ -1717,7 +1737,7 @@ backend_link(LLVMContextRef ctx, LLVMModuleRef umod, bool *linked,
 /*
  * What is left of the entries after optimization: their calls (not their
  * uses: the helper's error message names the function), and local slots.
- * -1 for both when the session's operators are the copies.
+ * -1 for both until counted.
  */
 static void
 backend_left(LLVMModuleRef umod, plllvm_jit_result *result)
@@ -1726,9 +1746,6 @@ backend_left(LLVMModuleRef umod, plllvm_jit_result *result)
 	int			allocas = 0;
 
 	result->be_calls_left = result->allocas_left = -1;
-	if (session.nentries == 0)
-		return;
-
 	for (int i = 0; i < session.nentries; i++)
 	{
 		LLVMValueRef fn = LLVMGetNamedFunction(umod, session.entries[i]);
@@ -2216,7 +2233,7 @@ global_check(LLVMValueRef gv, LLVMModuleRef hmod, int nargs, List **irrefs,
 			build_error(result, ERRCODE_INVALID_FUNCTION_DEFINITION,
 						psprintf("the IR must not define \"%s\"", name),
 						pstrdup(backend_reserved(name) ?
-								"Names starting with \"plllvm_\", the names of the host API and those of the server's bitcode (plllvm.ops = backend) are reserved." :
+								"Names starting with \"plllvm_\", the names of the host API and those of the server's bitcode are reserved." :
 								"Names starting with \"plllvm_\" and the names of the host API are reserved."));
 			return false;
 		}

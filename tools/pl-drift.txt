@@ -51,6 +51,6 @@ src/backend/commands/trigger.c ExecCallTriggerFunc 8e301c9c23e43669  # the call:
 src/backend/executor/spi.c SPI_register_trigger_data 262a6eb9b5c3214d  # relied on: it registers transition tables only, which decline
 
 # errsave_start() and errsave_finish() for a NULL context are ereport(ERROR),
-# which the helpers of src/plllvm_backend_bc.c rely on (plllvm.ops = backend)
+# which the helpers of src/plllvm_backend_bc.c rely on
 src/backend/utils/error/elog.c errsave_start 32ff7ceff9e1c380
 src/backend/utils/error/elog.c errsave_finish f20fcd7e9cea49f0

@@ -1,6 +1,7 @@
 --
--- plllvm.ops = backend: the operators call the server's own functions, inlined
--- from bitcode; the state, the fallback, the reserved names, the IR counters
+-- the operators call the server's own functions, inlined from bitcode: the
+-- state, the fallback, the refusals and their WARNING, the reserved names, the
+-- IR counters
 --
 -- Every state starts a session: the bitcode is read once, at the first use of
 -- LLVM, and Stage 1 and plpgsql_jit programs are cached.
@@ -14,11 +15,17 @@
 \set craft3 :abs_builddir '/src/plllvm_backend_craft3.bc'
 \set craft4 :abs_builddir '/src/plllvm_backend_craft4.bc'
 \set craft5 :abs_builddir '/src/plllvm_backend_craft5.bc'
+\set craft6 :abs_builddir '/src/plllvm_backend_craft6.bc'
+\set craft7 :abs_builddir '/src/plllvm_backend_craft7.bc'
+\set craft8 :abs_builddir '/src/plllvm_backend_craft8.bc'
+\set craft9 :abs_builddir '/src/plllvm_backend_craft9.bc'
+\set craft10 :abs_builddir '/src/plllvm_backend_craft10.bc'
 \set manifest1 :abs_builddir '/src/plllvm_backend_manifest1.bc'
 \set manifest2 :abs_builddir '/src/plllvm_backend_manifest2.bc'
 \set manifest3 :abs_builddir '/src/plllvm_backend_manifest3.bc'
 \set manifest4 :abs_builddir '/src/plllvm_backend_manifest4.bc'
 \set manifest5 :abs_builddir '/src/plllvm_backend_manifest5.bc'
+\set manifest6 :abs_builddir '/src/plllvm_backend_manifest6.bc'
 \pset null '(null)'
 -- the IR of a host API body that calls two operators; the argument is
 -- unknown, so the operators cannot fold
@@ -42,34 +49,10 @@ RETURNS TABLE(calls int4, allocas int4, ops bool) LANGUAGE sql AS $$
   SELECT max(be_calls_left), max(allocas_left), bool_or(helpers_linked > 0)
     FROM plllvm_code_cache() WHERE kind = k
 $$;
--- the default keeps the copies
+-- the bitcode next to the library: all 38 operators
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = copies;
-SELECT backend_bc FROM plllvm_session_info();
-            backend_bc             
------------------------------------
- off: the operators are the copies
-(1 row)
-
-SELECT ok FROM plllvm_jit_test(:'ir', 2);
- ok 
-----
- t
-(1 row)
-
-SELECT * FROM be_counters('function');
- calls  | allocas | ops 
---------+---------+-----
- (null) |  (null) | t
-(1 row)
-
--- the backend, its bitcode found next to the library: all 38 operators
-\c
-LOAD 'plllvm';
-SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SELECT backend_bc FROM plllvm_session_info();
        backend_bc        
 -------------------------
@@ -222,24 +205,10 @@ define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
  f  | declaration of "int4pl" does not match the host API
 (1 row)
 
--- the same bodies are fine with the copies
-\c
-LOAD 'plllvm';
-SET plllvm.regress_test_mode = on;
-SET plllvm.ops = copies;
-SELECT ok FROM plllvm_jit_test('
-define void @errfinish() { ret void }
-define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
- ok 
-----
- t
-(1 row)
-
 -- no bitcode: the operators call the server's functions, with the same results
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = 'none';
 SELECT backend_bc FROM plllvm_session_info();
               backend_bc              
@@ -280,9 +249,9 @@ SELECT calls > 0 AS calls_left, ops FROM be_counters('function');
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'stale';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: built for another server version, 200001
                 backend_bc                 
 -------------------------------------------
  refused: built for another server version
@@ -304,9 +273,9 @@ SELECT sqlstate_of('SELECT be_host(1500000000)', true);
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'corrupt';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: could not parse the file, Invalid bitcode wrapper header
             backend_bc             
 -----------------------------------
  refused: could not parse the file
@@ -315,9 +284,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = '/nonexistent/plllvm_backend.bc';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: could not read the file, No such file or directory
             backend_bc            
 ----------------------------------
  refused: could not read the file
@@ -326,9 +295,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'dir';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: the file is not a regular file
                backend_bc                
 -----------------------------------------
  refused: the file is not a regular file
@@ -337,9 +306,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft1';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: The file has no stamp.
            backend_bc            
 ---------------------------------
  refused: The file has no stamp.
@@ -348,7 +317,6 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft2';
 SELECT backend_bc FROM plllvm_session_info();
        backend_bc        
@@ -359,9 +327,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft3';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: The file has no stamp.
            backend_bc            
 ---------------------------------
  refused: The file has no stamp.
@@ -370,9 +338,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft4';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: The file has no stamp.
            backend_bc            
 ---------------------------------
  refused: The file has no stamp.
@@ -381,9 +349,9 @@ SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft5';
 SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: the server has no function errcode_zz
                    backend_bc                   
 ------------------------------------------------
  refused: the server has no function errcode_zz
@@ -404,12 +372,75 @@ define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
  t
 (1 row)
 
--- a types file whose list of operator functions is a pointer, a struct, a
--- scalar, a vector or an array of something else is not used at all
+-- a file built by another LLVM, with another fmgr ABI, for another target or
+-- data layout is refused, and one whose entry cannot be inlined loads the
+-- others, with a WARNING
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
+SET plllvm.backend_bc_path = :'craft6';
+SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: The file was built by LLVM 21, the server runs LLVM 22.
+               backend_bc               
+----------------------------------------
+ refused: The file was built by LLVM 21
+(1 row)
+
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft7';
+SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: The file and the library disagree on the fmgr ABI (probe 0).
+                              backend_bc                               
+-----------------------------------------------------------------------
+ refused: The file and the library disagree on the fmgr ABI (probe 0).
+(1 row)
+
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft8';
+SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: built for another target
+            backend_bc             
+-----------------------------------
+ refused: built for another target
+(1 row)
+
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft9';
+SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: the operators call the server's own functions, refused: built for another target
+            backend_bc             
+-----------------------------------
+ refused: built for another target
+(1 row)
+
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft10';
+SELECT backend_bc FROM plllvm_session_info();
+WARNING:  plllvm: not every operator is inlined, plllvm: 37/38 operators, PG 200000, LLVM 22, source postgresql 20devel files of 9510a826e4a sha256 2eee4315a1c05691e184fb079bff6cf0ad65da77821312e03a19e2a7a937f016
+       backend_bc        
+-------------------------
+ plllvm: 37/38 operators
+(1 row)
+
+SELECT ok FROM plllvm_jit_test(:'ir', 2);
+ ok 
+----
+ t
+(1 row)
+
+-- a types file whose list of operator functions is missing, a pointer, a
+-- struct, a scalar, a vector or an array of something else is not used at all
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
 SET plllvm.types_bc_path = :'manifest1';
 SELECT backend_bc FROM plllvm_session_info();  -- fail
 ERROR:  incompatible plllvm types file "plllvm_backend_manifest1.bc"
@@ -435,12 +466,15 @@ SELECT backend_bc FROM plllvm_session_info();  -- fail
 ERROR:  incompatible plllvm types file "plllvm_backend_manifest5.bc"
 DETAIL:  The file's list of operator functions is not a list of functions.
 HINT:  Rebuild and reinstall the plllvm extension.
+SET plllvm.types_bc_path = :'manifest6';
+SELECT backend_bc FROM plllvm_session_info();  -- fail
+ERROR:  incompatible plllvm types file "plllvm_backend_manifest6.bc"
+DETAIL:  The file has no list of operator functions.
+HINT:  Rebuild and reinstall the plllvm extension.
 RESET plllvm.types_bc_path;
--- only a superuser sets either
+-- only a superuser sets it
 CREATE ROLE regress_plllvm_backend;
 SET ROLE regress_plllvm_backend;
-SET plllvm.ops = backend;  -- fail
-ERROR:  permission denied to set parameter "plllvm.ops"
 SET plllvm.backend_bc_path = 'none';  -- fail
 ERROR:  permission denied to set parameter "plllvm.backend_bc_path"
 RESET ROLE;

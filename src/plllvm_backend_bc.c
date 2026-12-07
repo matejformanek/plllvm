@@ -8,7 +8,7 @@
  *
  * NB: This file will not be linked into the library.  The Makefile compiles
  * it to bitcode and links it with the server's own int.c, int8.c and float.c
- * into plllvm_backend.bc, which plllvm.ops = backend inlines (plllvm_jit.c).
+ * into plllvm_backend.bc, which plllvm_jit.c inlines.
  *
  *-------------------------------------------------------------------------
  *
@@ -25,7 +25,7 @@
  *    for which they are ereport(ERROR) (utils/elog.h:256), and the helpers
  *    below say so; plllvm_jit.c sends the calls of the inlined functions to
  *    them, so that the error block ends in pg_unreachable() and leaves the
- *    loop, as the copies' calls of the noreturn float_*_error() did.  The
+ *    loop, as a call of the noreturn float_*_error() would.  The
  *    false edge of errstart_cold() must be closed too: the dummy result of
  *    ereturn() would otherwise merge back into the loop.  They are not
  *    pg_always_inline, which is static and dropped from the bitcode.
