@@ -2899,6 +2899,9 @@ def main_trig(args):
         print("pj_fuzz: trigger programs whose every arm runs that end waiting "
               "above the ceiling of %.0f%%" % (100 * args.ceil_waiting))
         failed = True
+    if tally["waiting"] > 0.1 * args.n:
+        print("pj_fuzz: trigger programs that end waiting above the overall ceiling of 10%")
+        failed = True
     return 1 if failed else 0
 
 
