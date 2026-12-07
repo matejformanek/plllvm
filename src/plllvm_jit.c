@@ -272,6 +272,7 @@ plllvm_jit_session_ensure(void)
 	int			read_result;
 	char	   *read_error;
 	char	   *open_error = NULL;
+	char	   *shown;
 	bool		parse_failed = false;
 	char	   *parse_error = NULL;
 	char	   *incompatible = NULL;
@@ -386,18 +387,19 @@ plllvm_jit_session_ensure(void)
 	 * Said once per backend: a WARNING when the operators are not all inlined
 	 * although they should be, a LOG when none was asked for.
 	 */
+	shown = plllvm_regress_test_mode ?
+		plllvm_state_first_field(session.backend_state) : session.backend_state;
 	if (session.backend_warn && session.backend_bc != NULL)
 		ereport(WARNING,
-				(errmsg("plllvm: not every operator is inlined, %s",
-						session.backend_state)));
+				(errmsg("plllvm: not every operator is inlined, %s", shown)));
 	else if (session.backend_warn)
 		ereport(WARNING,
 				(errmsg("plllvm: the operators call the server's own functions, %s",
-						session.backend_state)));
+						shown)));
 	else if (session.backend_bc == NULL)
 		ereport(LOG,
 				(errmsg("plllvm: the operators call the server's own functions, %s",
-						session.backend_state)));
+						shown)));
 
 	INSTR_TIME_SET_CURRENT(duration);
 	INSTR_TIME_SUBTRACT(duration, starttime);
@@ -1265,6 +1267,21 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
 											 "target-features", strlen("target-features"));
 
 	return true;
+}
+
+/*
+ * The state of the operators up to its first comma: what stays the same
+ * between runs, for the regression tests (LLVM's own messages vary).
+ */
+char *
+plllvm_state_first_field(const char *state)
+{
+	char	   *copy = pstrdup(state);
+	char	   *comma = strchr(copy, ',');
+
+	if (comma != NULL)
+		*comma = '\0';
+	return copy;
 }
 
 /*

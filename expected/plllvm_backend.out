@@ -251,7 +251,7 @@ LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
 SET plllvm.backend_bc_path = :'stale';
 SELECT backend_bc FROM plllvm_session_info();
-WARNING:  plllvm: the operators call the server's own functions, refused: built for another server version, 200001
+WARNING:  plllvm: the operators call the server's own functions, refused: built for another server version
                 backend_bc                 
 -------------------------------------------
  refused: built for another server version
@@ -275,7 +275,7 @@ LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
 SET plllvm.backend_bc_path = :'corrupt';
 SELECT backend_bc FROM plllvm_session_info();
-WARNING:  plllvm: the operators call the server's own functions, refused: could not parse the file, Invalid bitcode wrapper header
+WARNING:  plllvm: the operators call the server's own functions, refused: could not parse the file
             backend_bc             
 -----------------------------------
  refused: could not parse the file
@@ -286,7 +286,7 @@ LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
 SET plllvm.backend_bc_path = '/nonexistent/plllvm_backend.bc';
 SELECT backend_bc FROM plllvm_session_info();
-WARNING:  plllvm: the operators call the server's own functions, refused: could not read the file, No such file or directory
+WARNING:  plllvm: the operators call the server's own functions, refused: could not read the file
             backend_bc            
 ----------------------------------
  refused: could not read the file
@@ -380,7 +380,7 @@ LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
 SET plllvm.backend_bc_path = :'craft6';
 SELECT backend_bc FROM plllvm_session_info();
-WARNING:  plllvm: the operators call the server's own functions, refused: The file was built by LLVM 21, the server runs LLVM 22.
+WARNING:  plllvm: the operators call the server's own functions, refused: The file was built by LLVM 21
                backend_bc               
 ----------------------------------------
  refused: The file was built by LLVM 21
@@ -424,7 +424,7 @@ LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
 SET plllvm.backend_bc_path = :'craft10';
 SELECT backend_bc FROM plllvm_session_info();
-WARNING:  plllvm: not every operator is inlined, plllvm: 37/38 operators, PG 200000, LLVM 22, source postgresql 20devel files of 9510a826e4a sha256 2eee4315a1c05691e184fb079bff6cf0ad65da77821312e03a19e2a7a937f016
+WARNING:  plllvm: not every operator is inlined, plllvm: 37/38 operators
        backend_bc        
 -------------------------
  plllvm: 37/38 operators

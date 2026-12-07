@@ -37,18 +37,6 @@ PG_FUNCTION_INFO_V1(plllvm_pj_ir);
 
 static bool resident_size(int64 *bytes);
 
-/* the state of the operators up to its first comma: what stays the same between runs */
-static char *
-first_field(const char *state)
-{
-	char	   *copy = pstrdup(state);
-	char	   *comma = strchr(copy, ',');
-
-	if (comma != NULL)
-		*comma = '\0';
-	return copy;
-}
-
 /*
  * The LLVM session of this backend; sets it up if needed
  */
@@ -92,7 +80,7 @@ plllvm_session_info(PG_FUNCTION_ARGS)
 		nulls[9] = true;
 	values[10] = Int64GetDatum(plllvm_spi_statements());
 	values[11] = CStringGetTextDatum(plllvm_regress_test_mode ?
-									 first_field(info.backend_bc) : info.backend_bc);
+									 plllvm_state_first_field(info.backend_bc) : info.backend_bc);
 
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
