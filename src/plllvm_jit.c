@@ -383,8 +383,8 @@ plllvm_jit_session_ensure(void)
 	MemoryContextSwitchTo(oldcxt);
 
 	/*
-	 * Said once per backend: a WARNING when the operators are not all
-	 * inlined although they should be, a LOG when none was asked for.
+	 * Said once per backend: a WARNING when the operators are not all inlined
+	 * although they should be, a LOG when none was asked for.
 	 */
 	if (session.backend_warn && session.backend_bc != NULL)
 		ereport(WARNING,
