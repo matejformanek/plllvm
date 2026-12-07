@@ -108,8 +108,14 @@ endif
 # empty BITCODE_CFLAGS of a meson-built server.
 #
 PLLLVM_CLANG ?= $(LLVM)/bin/clang
+# -fno-math-errno on every host: Darwin's clang has it by default, Linux's does
+# not, and without it the bitcode of float.c keeps a call of libm's sqrt() (and
+# of pow, exp, sin ...) where the Mac's has llvm.sqrt etc., so that bitcode
+# of one source differs with the build host.  float.c does not depend on errno:
+# dsqrt() and the others test the result (isinf, isnan, 0.0) and its input as
+# well, as its comments say, because "some platforms do not set errno".
 PLLLVM_BCFLAGS = -O2 -flto=thin -emit-llvm -fno-strict-aliasing -fwrapv \
-	-ffp-contract=off -Wno-ignored-attributes -Wno-empty-body
+	-fno-math-errno -ffp-contract=off -Wno-ignored-attributes -Wno-empty-body
 ifdef PG_SYSROOT
 PLLLVM_BCFLAGS += -isysroot $(PG_SYSROOT)
 endif
@@ -164,7 +170,7 @@ all: src/plllvm_backend.bc
 
 ifeq ($(BACKEND_BC_WHY),)
 src/plllvm_backend.bc: $(wildcard $(addprefix $(PG_SRC)/src/backend/,$(PLLLVM_BACKEND_SRCS))) \
-		src/plllvm_backend_bc.c src/plllvm_host.h PG_PIN tools/backend-bc.sh
+		src/plllvm_backend_bc.c src/plllvm_host.h PG_PIN tools/backend-bc.sh Makefile
 	./tools/backend-bc.sh build $@
 
 # for the plllvm_backend test: another stamp, a truncated file, stamps with a

@@ -817,7 +817,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `DirectFunctionCall2Coll()` does, and `plllvm_types_backend_entries[]` lists
   those functions once. The emitter and the helper names do not change.
 * `plllvm_backend.bc` is `int.c`, `int8.c` and `float.c` of the server's
-  source, compiled by the Makefile with the flags of the server's bitcode and
+  source, compiled by the Makefile with the flags of the server's bitcode (and
+  `-fno-math-errno` on every host, as Darwin's clang has it by default and
+  Linux's has not: `sqrt` stays a call otherwise) and
   linked with `plllvm_backend_bc.c`, which holds the stamp (server version,
   LLVM major, the fmgr layout, the source) and two helpers for the error
   blocks (below). The Makefile refuses a source that is not the installed
