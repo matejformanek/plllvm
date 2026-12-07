@@ -203,7 +203,8 @@ define i64 @f(ptr %p) {
 $ir$);
 
 -- an error in code generation fails the compile and drops its module
-SELECT ok, sqlstate, message
+-- LLVM's own wording after the position differs between targets
+SELECT ok, sqlstate, left(message, 39) AS message
   FROM plllvm_jit_test('define i64 @f(ptr %p) { call void asm sideeffect "no_such_insn", ""() ret i64 0 }');
 
 -- the size limit
