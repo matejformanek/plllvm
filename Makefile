@@ -54,7 +54,7 @@ REGRESS = plllvm_setup $(REGRESS_FEATURES) $(REGRESS_BACKEND) $(REGRESS_KERNELS)
 # variant only, REGRESS_PJ_OPT at opt level 3.
 REGRESS_PJ = pj_language pj_basic pj_errors pj_guards pj_execute pj_casts pj_sessions \
 		pj_control pj_kernels pj_ops pj_bounds pj_memory pj_boxed pj_abort pj_planfree pj_calls \
-		pj_byref pj_udf pj_typmod pj_raise pj_array pj_case pj_into pj_elements pj_sql pj_sql_into pj_sql_dml pj_results pj_fors pj_records
+		pj_byref pj_udf pj_typmod pj_raise pj_array pj_case pj_into pj_elements pj_sql pj_sql_into pj_sql_dml pj_results pj_fors pj_records pj_trig pj_trig_events pj_trig_write
 REGRESS_PJ_ONCE = pj_states pj_discard pj_execute_diff pj_arms pj_ctxraw pj_sql_once pj_fors_once \
 		pj_sql_sessions pj_sessions_midcall pj_route
 REGRESS_PJ_OPT = pj_kernels pj_ops
@@ -380,6 +380,10 @@ PLPGSQL_TESTS = plpgsql_array plpgsql_cache plpgsql_call plpgsql_control \
 	plpgsql_transaction plpgsql_trap plpgsql_trigger plpgsql_varprops
 PLPGSQL_LOAD = -c session_preload_libraries=plllvm
 
+# the core tests of installcheck-plpgsql-pj: plpgsql, and those with trigger
+# functions, which need test_setup and nothing else of the schedule
+PJPL_CORE = plpgsql triggers generated_stored generated_virtual updatable_views
+
 # $(call plpgsql_suite,name,PGOPTIONS)
 plpgsql_suite = \
 	export PGOPTIONS='$(2)' && \
@@ -562,7 +566,7 @@ pjpl_suite = \
 	{ export PJ_COMPILED=$(CURDIR)/$(PJPL)/$(1)/compiled.txt; \
 		$(pg_regress_installcheck) --host=/tmp --port=$(PLLLVM_PORT) --use-existing \
 		--inputdir=$(5) --dlpath=$(PG_BUILD)/src/test/regress \
-		--outputdir=$(PJPL)/$(1)/core --dbname=regression plpgsql || true; }
+		--outputdir=$(PJPL)/$(1)/core --dbname=regression $(PJPL_CORE) || true; }
 
 installcheck-plpgsql-pj: port-ok
 	@case "$(origin PLLLVM_PORT):$(PLLLVM_PORT)" in file:*|*:|*:544[2-5]) \
@@ -570,7 +574,7 @@ installcheck-plpgsql-pj: port-ok
 	  exit 1;; esac
 	rm -rf $(PJPL)
 	$(call pjpl_inputs,$(PJPL)/in/pl,$(PG_SRC)/src/pl/plpgsql/src,$(PLPGSQL_TESTS))
-	$(call pjpl_inputs,$(PJPL)/in/core,$(PG_SRC)/src/test/regress,plpgsql)
+	$(call pjpl_inputs,$(PJPL)/in/core,$(PG_SRC)/src/test/regress,$(PJPL_CORE))
 	$(call pjpl_suite,base,,,$(PG_SRC)/src/pl/plpgsql/src,$(PG_SRC)/src/test/regress)
 	$(call pjpl_suite,off,$(PLPGSQL_LOAD) -c plllvm.plpgsql_jit=off,--load-extension=plllvm,$(PJPL)/in/pl,$(PJPL)/in/core)
 	$(call pjpl_suite,on,$(PLPGSQL_LOAD),--load-extension=plllvm,$(PJPL)/in/pl,$(PJPL)/in/core)
@@ -612,7 +616,7 @@ pl-drift:
 # at opt level 0 and 2, NREC recursive ones, NREF over text and numeric and
 # NELEM of reads and stores of array elements, NSQL of PERFORM, SELECT INTO and
 # statements for SPI, NDML of the same with INSERT, UPDATE and DELETE, NFORS of
-# the same with FOR loops over a query, NROW of
+# the same with FOR loops over a query, NTRIG of trigger functions, NROW of
 # OUT parameters and composite results, in the throwaway database pj_fuzz.  A
 # difference is reported by seed, with the program and both outputs in
 # results-fuzz/.  Not part of installcheck or verify.  NCX programs of each of
@@ -627,6 +631,7 @@ NSQL ?= 500
 NDML ?= 500
 NROW ?= 500
 NFORS ?= 500
+NTRIG ?= 500
 SEED ?= 1
 
 .PHONY: fuzz-pj check-pj-fuzz check-oracle
@@ -662,6 +667,8 @@ fuzz-pj: port-ok check-oracle
 	    --mode dml --n $(NDML) --seed $(SEED) --opt-level $$o --out results-fuzz/dml-O$$o || rc=1; \
 	  $(PJ_FUZZ) \
 	    --mode fors --n $(NFORS) --seed $(SEED) --opt-level $$o --out results-fuzz/fors-O$$o || rc=1; \
+	  $(PJ_FUZZ) \
+	    --mode trig --n $(NTRIG) --seed $(SEED) --opt-level $$o --out results-fuzz/trig-O$$o || rc=1; \
 	  $(PJ_FUZZ) \
 	    --mode row --n $(NROW) --seed $(SEED) --opt-level $$o --out results-fuzz/row-O$$o || rc=1; \
 	done; \
@@ -722,6 +729,9 @@ check-pj-fuzz: port-ok
 	$(PJ_FUZZ) \
 	  --mode fors --seed 21 --n 150 --opt-level 0 --out results-fuzz/fors-O0 > results-fuzz/fors-O0.log; \
 	  rc=$$?; cat results-fuzz/fors-O0.log >&2; [ $$rc = 0 ]
+	$(PJ_FUZZ) \
+	  --mode trig --seed 21 --n 150 --opt-level 0 --out results-fuzz/trig-O0 > results-fuzz/trig-O0.log; \
+	  rc=$$?; cat results-fuzz/trig-O0.log >&2; [ $$rc = 0 ]
 	$(PJ_FUZZ) \
 	  --mode row --seed 21 --n 150 --opt-level 0 --out results-fuzz/row-O0 > results-fuzz/row-O0.log; \
 	  rc=$$?; cat results-fuzz/row-O0.log >&2; [ $$rc = 0 ]

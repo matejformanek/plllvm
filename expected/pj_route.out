@@ -96,8 +96,10 @@ CREATE TABLE pr_ta (a int);
 CREATE TABLE pr_tb (a int);
 CREATE FUNCTION pr_trg() RETURNS trigger LANGUAGE plpgsql_jit AS $$
 BEGIN RETURN NEW; END $$;
-CREATE TRIGGER pr_trg_a BEFORE INSERT ON pr_ta FOR EACH ROW EXECUTE FUNCTION pr_trg();
-CREATE TRIGGER pr_trg_b BEFORE INSERT ON pr_tb FOR EACH ROW EXECUTE FUNCTION pr_trg();
+CREATE TRIGGER pr_trg_a AFTER INSERT ON pr_ta REFERENCING NEW TABLE AS nt
+  FOR EACH ROW EXECUTE FUNCTION pr_trg();
+CREATE TRIGGER pr_trg_b AFTER INSERT ON pr_tb REFERENCING NEW TABLE AS nt
+  FOR EACH ROW EXECUTE FUNCTION pr_trg();
 SELECT pr_run($$INSERT INTO pr_ta SELECT g FROM generate_series(1, 5) g;
                 INSERT INTO pr_tb SELECT g FROM generate_series(1, 5) g;
                 INSERT INTO pr_ta SELECT g FROM generate_series(1, 5) g;

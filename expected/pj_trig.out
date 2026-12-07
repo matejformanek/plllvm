@@ -1,0 +1,218 @@
+\set ECHO none
+BEGIN;
+INSERT INTO pt_t SELECT g, g, 'r' FROM generate_series(1, 3) g;
+NOTICE:  t_bs BEFORE INSERT STATEMENT
+NOTICE:  t_aft AFTER INSERT ROW 1 <NULL>
+NOTICE:  t_aft AFTER INSERT ROW 2 <NULL>
+NOTICE:  t_aft AFTER INSERT ROW 3 <NULL>
+NOTICE:  t_as AFTER INSERT STATEMENT
+UPDATE pt_t SET a = a + 10;
+NOTICE:  t_bs BEFORE UPDATE STATEMENT
+NOTICE:  t_aft AFTER UPDATE ROW 1 1
+NOTICE:  t_aft AFTER UPDATE ROW 2 2
+NOTICE:  t_aft AFTER UPDATE ROW 3 3
+NOTICE:  t_as AFTER UPDATE STATEMENT
+UPDATE pt_t SET a = a + 10;
+NOTICE:  t_bs BEFORE UPDATE STATEMENT
+NOTICE:  t_aft AFTER UPDATE ROW 1 1
+NOTICE:  t_aft AFTER UPDATE ROW 2 2
+NOTICE:  t_aft AFTER UPDATE ROW 3 3
+NOTICE:  t_as AFTER UPDATE STATEMENT
+DELETE FROM pt_t WHERE id = 1;
+NOTICE:  t_bs BEFORE DELETE STATEMENT
+NOTICE:  t_aft AFTER DELETE ROW <NULL> 1
+NOTICE:  t_as AFTER DELETE STATEMENT
+SELECT string_agg(a || '=' || b, ' ' ORDER BY id) FROM pt_t;
+38=t_bef:UPDATE:BEFORE:ROW:pt_t:t_bef:UPDATE:BEFORE:ROW:pt_t:t_bef:INSERT:BEFORE:ROW:pt_t 42=t_bef:UPDATE:BEFORE:ROW:pt_t:t_bef:UPDATE:BEFORE:ROW:pt_t:t_bef:INSERT:BEFORE:ROW:pt_t
+COMMIT;
+BEGIN;
+INSERT INTO pt_v SELECT g, g, 'v' FROM generate_series(1, 3) g;
+NOTICE:  INSTEAD OF INSERT 1 <NULL>
+NOTICE:  INSTEAD OF INSERT 2 <NULL>
+NOTICE:  INSTEAD OF INSERT 3 <NULL>
+UPDATE pt_v SET a = a + 1;
+NOTICE:  INSTEAD OF UPDATE 2 2
+NOTICE:  INSTEAD OF UPDATE 3 3
+DELETE FROM pt_v;
+NOTICE:  INSTEAD OF DELETE <NULL> 2
+NOTICE:  INSTEAD OF DELETE <NULL> 3
+SELECT pt_w('TRUNCATE pt_x');
+NOTICE:  t_tr BEFORE TRUNCATE STATEMENT
+NOTICE:  t_tr BEFORE TRUNCATE STATEMENT
+NOTICE:  t_tr BEFORE TRUNCATE STATEMENT
+
+COMMIT;
+SELECT pt_entries('pt_bef()', 'compiled', 1), pt_entries('pt_aft()', 'compiled', 1),
+  pt_entries('pt_stmt()', 'compiled', 3), pt_entries('pt_io()', 'compiled', 1) \gset
+\set ECHO none
+INSERT INTO pt_d SELECT g FROM generate_series(1, 3) g;
+BEGIN;
+DELETE FROM pt_d;
+SELECT count(*) FROM pt_d;
+3
+SELECT pt_w('INSERT INTO pt_s VALUES (2)');
+
+SELECT count(*) FROM pt_s;
+3
+COMMIT;
+SELECT pt_entries('pt_skip()', 'compiled', 1), pt_entries('pt_srow()', 'compiled', 1) \gset
+\set ECHO none
+BEGIN;
+INSERT INTO pt_g (id, a) SELECT g, g FROM generate_series(1, 3) g;
+NOTICE:  INSERT 1 <NULL> <NULL>
+NOTICE:  INSERT 2 <NULL> <NULL>
+NOTICE:  INSERT 3 <NULL> <NULL>
+UPDATE pt_g SET a = a + 1;
+NOTICE:  UPDATE 2 <NULL> 10
+NOTICE:  UPDATE 3 <NULL> 20
+NOTICE:  UPDATE 4 <NULL> 30
+SELECT string_agg(g::text, ',' ORDER BY id) FROM pt_g;
+20,30,40
+COMMIT;
+SELECT pt_entries('pt_gen()', 'compiled', 1) \gset
+-- a result of another row type, with an attribute map (the table has a
+-- dropped column), and one that does not match
+CREATE TABLE pt_m (id int, junk int, a int);
+ALTER TABLE pt_m DROP COLUMN junk;
+\set ECHO none
+BEGIN;
+INSERT INTO pt_m SELECT g, g FROM generate_series(1, 3) g;
+INSERT INTO pt_m SELECT g, g FROM generate_series(4, 6) g;
+SELECT string_agg(a::text, ',' ORDER BY id) FROM pt_m;
+6,7,8,9,10,11
+COMMIT;
+SELECT pt_try('INSERT INTO pt_n2 VALUES (1, 1)');
+42804 returned row structure does not match the structure of the triggering table / PL/pgSQL function pt_mis() during function exit / SQL statement "INSERT INTO pt_n2 VALUES (1, 1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+42804 returned row structure does not match the structure of the triggering table / PL/pgSQL function pt_mis() during function exit / SQL statement "INSERT INTO pt_n2 VALUES (1, 1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+42804 returned row structure does not match the structure of the triggering table / PL/pgSQL function pt_mis() during function exit / SQL statement "INSERT INTO pt_n2 VALUES (1, 1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+
+SELECT pt_entries('pt_map()', 'compiled', 1) \gset
+SELECT pt_entries('pt_mis()', 'compiled', 1) \gset
+\set ECHO none
+SELECT pt_try('INSERT INTO pt_r VALUES (1)');
+2F005 control reached end of trigger procedure without RETURN / PL/pgSQL function pt_noret() / SQL statement "INSERT INTO pt_r VALUES (1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+2F005 control reached end of trigger procedure without RETURN / PL/pgSQL function pt_noret() / SQL statement "INSERT INTO pt_r VALUES (1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+2F005 control reached end of trigger procedure without RETURN / PL/pgSQL function pt_noret() / SQL statement "INSERT INTO pt_r VALUES (1)" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+
+BEGIN;
+INSERT INTO pt_r2 SELECT g FROM generate_series(1, 3) g;
+SELECT count(*) FROM pt_r2;
+0
+COMMIT;
+SELECT pt_entries('pt_noret()', 'compiled', 1), pt_entries('pt_null()', 'compiled', 1) \gset
+-- the arguments and names of the trigger, on every row of a block; a read-only
+-- query and a tree for the executor that name NEW and TG_*
+CREATE TABLE pt_a (id int);
+CREATE TABLE pt_look (op text, id int);
+INSERT INTO pt_look SELECT 'INSERT', g FROM generate_series(1, 5) g;
+\set ECHO none
+BEGIN;
+INSERT INTO pt_a SELECT g FROM generate_series(1, 3) g;
+NOTICE:  x y z 2 t_args:1 1 public
+NOTICE:  x y z 2 t_args:2 2 public
+NOTICE:  x y z 2 t_args:3 3 public
+INSERT INTO pt_a SELECT g FROM generate_series(4, 6) g;
+NOTICE:  x y z 2 t_args:4 4 public
+NOTICE:  x y z 2 t_args:5 5 public
+NOTICE:  x y z 2 t_args:6 5 public
+COMMIT;
+SELECT pt_entries('pt_args()', 'compiled', 1) \gset
+\set ECHO none
+SELECT pt_w('INSERT INTO pt_b VALUES (1)');
+
+SELECT pj_expect('pt_wr0()', 'declined:trigger:dml') \gset
+\set ECHO none
+BEGIN;
+INSERT INTO pt_c SELECT g FROM generate_series(1, 3) g;
+SELECT pt_w('INSERT INTO pt_e VALUES (1)');
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+
+COMMIT;
+SELECT pj_expect('pt_set()', 'declined:datum:record'), pj_expect('pt_ref()', 'declined:trigger:transition table') \gset
+CREATE FUNCTION pt_ref2() RETURNS trigger LANGUAGE :pj_lang AS $$
+BEGIN RAISE NOTICE '% %', TG_OP, TG_LEVEL; RETURN NULL; END $$;
+CREATE TRIGGER t_ref2 AFTER INSERT ON pt_f FOR EACH STATEMENT EXECUTE FUNCTION pt_ref2();
+SELECT pt_w('INSERT INTO pt_f VALUES (1)');
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+
+SELECT pj_expect('pt_ref2()', 'compiled') \gset
+CREATE OR REPLACE TRIGGER t_ref2 AFTER INSERT ON pt_f REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION pt_ref2();
+SELECT pt_w('INSERT INTO pt_f VALUES (2)');
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+NOTICE:  INSERT STATEMENT
+
+SELECT pj_expect('pt_ref2()', 'interpreted:transition table') \gset
+\set ECHO none
+BEGIN;
+INSERT INTO pt_al SELECT g, g FROM generate_series(1, 3) g;
+NOTICE:  1 1
+NOTICE:  2 2
+NOTICE:  3 3
+ALTER TABLE pt_al ADD COLUMN z text DEFAULT 'z';
+INSERT INTO pt_al SELECT g, g FROM generate_series(4, 6) g;
+NOTICE:  4 4
+NOTICE:  5 5
+NOTICE:  6 6
+SELECT pj_expect('pt_alt()', 'compiled') \gset
+ALTER TABLE pt_al DROP COLUMN id;
+SELECT pt_try('INSERT INTO pt_al SELECT g FROM generate_series(7, 9) g');
+42703 record "new" has no field "id" / PL/pgSQL function pt_alt() line 2 at RAISE / SQL statement "INSERT INTO pt_al SELECT g FROM generate_series(7, 9) g" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+42703 record "new" has no field "id" / PL/pgSQL expression "NEW.id" / PL/pgSQL function pt_alt() line 2 at RAISE / SQL statement "INSERT INTO pt_al SELECT g FROM generate_series(7, 9) g" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+42703 record "new" has no field "id" / PL/pgSQL expression "NEW.id" / PL/pgSQL function pt_alt() line 2 at RAISE / SQL statement "INSERT INTO pt_al SELECT g FROM generate_series(7, 9) g" / PL/pgSQL function pt_try(text,integer) line 5 at EXECUTE
+
+ROLLBACK;
+\set ECHO none
+BEGIN;
+INSERT INTO pt_p SELECT g, g FROM generate_series(1, 9) g;
+NOTICE:  pt_p1 1 1
+NOTICE:  pt_p2 2 2
+NOTICE:  pt_p0 3 3
+NOTICE:  pt_p1 4 4
+NOTICE:  pt_p2 5 5
+NOTICE:  pt_p0 6 6
+NOTICE:  pt_p1 7 7
+NOTICE:  pt_p2 8 8
+NOTICE:  pt_p0 9 9
+INSERT INTO pt_q1 SELECT g, g FROM generate_series(1, 3) g;
+NOTICE:  pt_q1 1 1
+NOTICE:  pt_q1 2 2
+NOTICE:  pt_q1 3 3
+INSERT INTO pt_q2 SELECT g, g FROM generate_series(1, 3) g;
+NOTICE:  pt_q2 1 1
+NOTICE:  pt_q2 2 2
+NOTICE:  pt_q2 3 3
+COMMIT;
+SELECT pt_entries('pt_part()', 'compiled', 5, 5) \gset
+\set ECHO none
+BEGIN;
+INSERT INTO pt_nest SELECT g FROM generate_series(4, 8) g;
+NOTICE:  in 4 INSERT
+NOTICE:  in 5 INSERT
+NOTICE:  in 6 INSERT
+NOTICE:  in 7 INSERT
+NOTICE:  in 8 INSERT
+INSERT INTO pt_nest VALUES (1);
+NOTICE:  in 3 INSERT
+NOTICE:  in 2 INSERT
+NOTICE:  in 1 INSERT
+SELECT count(*) FROM pt_nest;
+8
+COMMIT;
+SELECT pt_entries('pt_nst()', 'compiled', 1) \gset
+\set ECHO none
+BEGIN;
+INSERT INTO pt_k SELECT g FROM generate_series(1, 3) g;
+INSERT INTO pt_k SELECT g FROM generate_series(4, 6) g;
+COMMIT;
+NOTICE:  con 1 INSERT
+NOTICE:  con 2 INSERT
+NOTICE:  con 3 INSERT
+NOTICE:  con 4 INSERT
+NOTICE:  con 5 INSERT
+NOTICE:  con 6 INSERT
+SELECT pt_entries('pt_con()', 'compiled', 1) \gset

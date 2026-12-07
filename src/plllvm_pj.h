@@ -84,6 +84,8 @@ typedef struct plllvm_pj_info
 	char	   *symbol;			/* of the resident code, or NULL */
 } plllvm_pj_info;
 
+struct Trigger;
+struct TriggerData;
 struct PjVariant;
 struct PjHarvest;
 struct PjLevel;
@@ -111,6 +113,8 @@ typedef struct PjCtx
 	struct PjCtx *outer;		/* the frame of the same entry below */
 	int32		fors_open;		/* portals of a FOR over a query not closed
 								 * yet */
+	bool		no_restart;		/* a conversion that runs user code gave the
+								 * call back: no variant restarts again */
 } PjCtx;
 
 typedef Datum (*PjCode) (FunctionCallInfo fcinfo, PjCtx *ctx);
@@ -180,6 +184,8 @@ typedef struct PjCast
 {
 	CachedExpression *cexpr;
 	uint64		gen;			/* changes with cexpr */
+	bool		user;			/* it may run code of a user's: a function, a
+								 * domain's constraints, the input of a type */
 } PjCast;
 
 typedef enum PjPath
@@ -240,6 +246,9 @@ typedef struct PjExpr
 	PjCast	   *cast;			/* guard of the cast, if there is one */
 	uint64		cast_gen;
 	Const	   *folded;
+	List	   *guards;			/* what the arm it is in needs: for each
+								 * condition 2 * its expression + whether it
+								 * is to be true, outermost first */
 } PjExpr;
 
 /* what the translator found in a function, once per pre-check */
@@ -259,6 +268,16 @@ typedef struct PjScope
 	bool		has_notice;		/* a RAISE may have an effect a deopt would
 								 * repeat */
 } PjScope;
+
+/*
+ * What an event decides: the values of TG_OP, TG_WHEN and TG_LEVEL, and the
+ * datums that hold them, so that a condition on them folds
+ */
+typedef struct PjFold
+{
+	int			dno[3];
+	Datum		val[3];
+} PjFold;
 
 typedef enum PjSiteKind
 {
@@ -282,6 +301,8 @@ typedef struct PjVariant
 	struct PjVariant *next;
 	int			opt_level;
 	int			codegen;
+	uint32		event;			/* of a trigger function: the timing, the
+								 * level and the operation, else 0 */
 	plllvm_jit_module *mod;
 	PjCode		code;
 	bool		failed;
@@ -367,11 +388,13 @@ typedef struct PjHarvest
 	int			npos;
 	int			nbase;			/* then one per expression */
 	bool		has_notice;		/* as in PjScope */
+	bool		no_restart;		/* as in PjCtx, of a call before */
 	const char *soft_miss;		/* path of the last guard miss that is no
 								 * reason to translate again: a plan to be
 								 * made again, a table that is locked */
 	struct PLpgSQL_function *func;
 	bool		has_rec;		/* true, when a datum of it is a record */
+	bool		trig;			/* a DML trigger function */
 	List	   *fori;
 	int			exit_pos;		/* of the conversion of a composite result */
 	Oid			rettype;		/* of the function */
@@ -410,6 +433,8 @@ extern void plllvm_pj_fors_close(PjCtx *ctx, int32 idx);
 extern Datum plllvm_pj_convert(PjCtx *ctx, Datum value, bool *isnull,
 							   Oid srctype, int32 srctypmod,
 							   Oid dsttype, int32 dsttypmod);
+extern bool plllvm_pj_convert_user(Oid srctype, int32 srctypmod,
+								   Oid dsttype, int32 dsttypmod);
 
 /* plllvm_pj_boxed.c */
 extern PjLevel *plllvm_pj_level(PjCtx *ctx);
@@ -428,6 +453,9 @@ extern void plllvm_pj_list_hook(ParamListInfo li,
 								struct PLpgSQL_expr *expr);
 extern void plllvm_pj_rec_store(PjCtx *ctx, int dno, HeapTuple tup,
 								TupleDesc desc, uint64 *prev_id);
+extern const char *plllvm_pj_trig_reason(const struct Trigger *trigger);
+extern void plllvm_pj_trig_fold(struct PLpgSQL_function *func,
+								struct TriggerData *td, PjFold *fold);
 
 /* plllvm_plpgsql.c */
 extern struct PLpgSQL_plugin *plllvm_pj_plugin(void);
@@ -437,7 +465,7 @@ extern ParamFetchHook plllvm_pj_stock_fetch(void);
 /* plllvm_pj_translate.c */
 extern void plllvm_pj_scope(struct PLpgSQL_function *func, PjScope *scope);
 extern bool plllvm_pj_per_argtypes(struct PLpgSQL_function *func);
-extern void plllvm_pj_classify(PjScope *scope);
+extern void plllvm_pj_classify(PjScope *scope, const PjFold *fold);
 extern const char *plllvm_pj_harvest(struct PLpgSQL_function *func,
 									 const PjScope *scope, PjHarvest *h);
 typedef enum PjEmitResult
@@ -448,7 +476,7 @@ typedef enum PjEmitResult
 } PjEmitResult;
 
 extern PjEmitResult plllvm_pj_emit(struct PLpgSQL_function *func, PjHarvest *h,
-								   PjVariant *v);
+								   PjVariant *v, const PjFold *fold);
 extern const char *plllvm_pj_stmt_typename(void *stmt);
 extern struct PjCast *plllvm_pj_cast_get(Oid srctype, int32 srctypmod,
 										 Oid dsttype, int32 dsttypmod,

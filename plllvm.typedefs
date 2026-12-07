@@ -69,6 +69,7 @@ ExecProcNodeMtd
 ExecRowMark
 ExpandedObjectHeader
 ExpandedObjectMethods
+ExpandedRecordFieldInfo
 ExpandedRecordHeader
 Expr
 ExprBucket
@@ -228,6 +229,7 @@ PLpgSQL_nsitem_type
 PLpgSQL_plugin
 PLpgSQL_promise_type
 PLpgSQL_rec
+PLpgSQL_recfield
 PLpgSQL_resolve_option
 PLpgSQL_row
 PLpgSQL_rwopt
@@ -292,7 +294,9 @@ PjEmitResult
 PjEntry
 PjEnv
 PjErrArg
+PjEventFold
 PjExpr
+PjFold
 PjForError
 PjFrame
 PjH1
@@ -464,6 +468,7 @@ int32
 int32_t
 int64
 int64_t
+int8
 int8_t
 int_fast16_t
 int_fast32_t

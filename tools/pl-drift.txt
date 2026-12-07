@@ -34,13 +34,21 @@ src/backend/executor/execExpr.c ExecInitExprRec 588a441ad7212cd4  # the step of 
 # again, but which fields of the state they read is to be checked again
 src/pl/plpgsql/src/pl_exec.c exec_eval_datum 6448348fd3b403dc  # a record and its fields; also the model of the row of the OUT parameters
 src/pl/plpgsql/src/pl_exec.c plpgsql_estate_setup 7cea0c8bc8f833d1  # the pointers it gives a plugin, the parameter hooks
-src/pl/plpgsql/src/pl_exec.c exec_assign_value eaf6c9f28c688caf  # the start of a record
+src/pl/plpgsql/src/pl_exec.c exec_assign_value eaf6c9f28c688caf  # the start of a record, a field of one
 src/pl/plpgsql/src/pl_exec.c instantiate_empty_record_variable 0a0a3ec59c6a99fc  # 55000
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_compile 76c4a7048bc55eb5  # for a record and its fields
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_recfield b01b03d40ca8288f  # the step of a field; its type check is also copied
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_generic 5bdf37a23c44e5f4  # its other steps
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_eval_generic_ro e9766a7d5d8eebd6
 src/pl/plpgsql/src/pl_exec.c plpgsql_param_fetch 64b0e540c9122cd3  # a field of a statement that is planned or copied
+
+# trigger functions (src/plllvm_pj_rc.c, src/plllvm_pj.c): the entry, the end
+# of the body and the exit are written again; the rest is relied on
+src/pl/plpgsql/src/pl_exec.c plpgsql_exec_trigger 4b769cf907472765  # the entry, 2F005 and the exit, written again
+src/pl/plpgsql/src/pl_exec.c plpgsql_fulfill_promise 2f1a03f419bac288  # a promise, read through exec_eval_datum
+src/pl/plpgsql/src/pl_exec.c assign_simple_var f0236c96b3ab6dc6  # where a promise stores its value
+src/backend/commands/trigger.c ExecCallTriggerFunc 8e301c9c23e43669  # the call: no arguments, isnull false, the per-tuple memory
+src/backend/executor/spi.c SPI_register_trigger_data 262a6eb9b5c3214d  # relied on: it registers transition tables only, which decline
 
 # errsave_start() and errsave_finish() for a NULL context are ereport(ERROR),
 # which the helpers of src/plllvm_backend_bc.c rely on (plllvm.ops = backend)

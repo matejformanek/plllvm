@@ -99,7 +99,7 @@ a difference.  The run fails if fewer than --floor-dml of the programs ran a
 statement that writes through SPI in compiled code.
 --mode fors writes the programs of sql with FOR loops over a query: scalar
 targets and a record, whose fields the body reads in expressions and
-statements, row counts around the batches of 10 and 50, a query that raises
+statements and in some programs assigns, row counts around the batches of 10 and 50, a query that raises
 at a row, labelled EXIT and CONTINUE across loops, RETURN in a body, statements
 of the body, and FOR UPDATE.  The run fails if fewer than --floor-fors of the
 programs with such a loop, or --floor-fors-rec of those with a loop into a
@@ -107,6 +107,23 @@ record, ran SQL compiled, or --floor-fors-pure of the programs of loops
 alone, whose only SQL is the loops' queries, ran one (sql_execs counts the
 query of a loop once).  The programs have a statement_timeout of a minute,
 which a loaded machine does not reach.
+--mode trig writes trigger functions over the statements of sql (those that
+only read: a statement that writes declines in a trigger function), with
+TG_OP, TG_WHEN, TG_LEVEL, the arguments and the fields of NEW and OLD among
+them (and assignments to a field of NEW), in IF, ELSIF and CASE arms that an event excludes.  The table's trigger
+is replaced between the statements that fire it (CREATE OR REPLACE TRIGGER
+keeps the function): another timing, level and set of operations, so that one
+function runs as several variants, and the statements are INSERT, UPDATE,
+DELETE and TRUNCATE of several rows, the table printed after each.  A fifth of
+the programs have integer expressions only, without SQL and messages, with a
+branch that no call has planned, so that their code gives calls back.  The run
+fails if fewer than --floor-trig of the programs ran compiled, if none
+deopted, or if more than --ceil-waiting of the flat ones end waiting.  A flat
+program has no IF of the statements of sql and no divisor that raises, so that
+the last warm-up runs, and plans, every arm its event does not exclude; the
+others (an IF on found, nested or repeated conditions, a divisor kept) may
+leave an arm unplanned and the function waiting, and are counted apart.  The
+run fails too if fewer than --floor-flat of the programs are flat.
 --mode row writes functions with OUT parameters (one, several, INOUT) and
 with a composite result: RETURN ROW(...), a cast to the row type of a table,
 a call of a function that returns it, NULL, RECORD, and the row type of a table
@@ -135,10 +152,11 @@ schema name is normalised.  Every statement of a script is a step.
 
 Usage: pj_fuzz.py --psql <psql> --host <dir> --port <port> [--n N] [--start I]
                   [--seed S] [--opt-level 0|2|3] [--out dir] [--floor 0.5]
-                  [--mode flat|rec|ref|elem|sql|dml|fors|row] [--cx] [--floor-cx 0.15]
+                  [--mode flat|rec|ref|elem|sql|dml|fors|trig|row] [--cx] [--floor-cx 0.15]
                   [--floor-elem 0.9] [--floor-sql 0.4] [--floor-into 0.3]
                   [--floor-dml 0.25] [--floor-fors 0.4] [--floor-fors-pure 0.4]
                   [--floor-fors-rec 0.4] [--floor-row 0.6] [--floor-recover 0.9]
+                  [--floor-trig 0.6] [--ceil-waiting 0.02] [--floor-flat 0.5]
 """
 import argparse
 import os
@@ -2146,6 +2164,7 @@ class SqlGen:
         self.labels = []            # of the loops around the statement
         self.nfors = 0
         self.nrec = 0               # of the loops, those into the record rc
+        self.flat = False           # no IF: every statement runs at every call
 
     def collect(self):
         return " r := r || found::text || coalesce(tx, '-') || coalesce(ix::text, '-') || coalesce(big::text, '-');"
@@ -2347,6 +2366,9 @@ class SqlGen:
                 body = body.replace(a, b)
             # the other statements read the loop variables, as with scalars
             body = "i := rc.i; tx := rc.tx; " + body
+            # in every other one, assignments to the fields
+            if self.nrec % 2:
+                body = "rc.i := rc.i * 1; rc.tx := rc.tx || 'w'; " + body
             if not raising:
                 after += " r := r || coalesce(rc.tx, '-') || coalesce(rc::text, '-');"
                 if not self.pure:
@@ -2370,6 +2392,8 @@ class SqlGen:
             body = " ".join(self.stmt(d - 1, True) for _ in range(r.randint(1, 3)))
             return "FOR i IN 1..least(n, 5) LOOP %s END LOOP;" % body
         then = " ".join(self.stmt(d - 1, loop) for _ in range(r.randint(1, 2)))
+        if self.flat:
+            return then
         els = ""
         if r.random() < 0.4:
             els = " ELSE " + " ".join(self.stmt(d - 1, loop) for _ in range(r.randint(1, 2)))
@@ -2625,6 +2649,258 @@ def main_sql(args):
     if args.mode == "sql" and tally["into-ran-sql"] < args.floor_into * tally["into-programs"]:
         print("pj_fuzz: programs of SELECT INTO that ran SQL compiled below the floor of %.0f%%"
               % (100 * args.floor_into))
+        failed = True
+    return 1 if failed else 0
+
+
+# ---- trigger functions (--mode trig)
+
+TRIG_OPS = ["INSERT", "UPDATE", "DELETE"]
+
+
+TRIG_VALUES = ("row3", "x", "row1")
+
+
+class TrigProgram(SqlProgram):
+    """A trigger function f on the table tr_t (k int, v text): the statements
+    of SqlGen, which read sq_t, with n, t taken from the row, and statements
+    of the trigger's own over TG_* and the fields of NEW and OLD."""
+
+    def __init__(self, seed, cat=None, cx=False):
+        r = random.Random(seed)
+        self.rng = r
+        self.seed = seed
+        self.fors = False
+        self.dml = False
+        self.into = r.random() < 0.4
+        self.pure = False
+        self.has_fors = False
+        self.has_rec = False
+        self.timeout = "10s"
+        self.priv = False
+        self.real = {}
+        self.status_cols = ("state, coalesce(reason, ''), compiled_calls, calls, deopts, "
+                            "(SELECT sql_execs FROM plllvm_pj_stats()), last_path")
+        # a program whose SQL keeps a divisor that raises: counted apart
+        self.raising = False
+        # no SQL and no message: the code may give a call back, at a branch that
+        # no call has planned
+        self.plain = r.random() < 0.2
+        # no IF of SqlGen and no raising divisor: each statement runs at every
+        # call of the warm-up, so the last one plans every arm that its event
+        # does not exclude.  Drawn apart, so that the other programs stay what
+        # they were.
+        self.flat = not self.plain and random.Random(seed + ":flat").random() < 0.75
+        if self.plain:
+            self.body = [self.pstmt() for _ in range(r.randint(2, 4))]
+            self.body.append("IF n = %d THEN IF OLD.k > 0 THEN RETURN NULL; END IF; "
+                             "h := h * n; END IF;" % SQL_RARE)
+            self.steps = self.make_steps()
+            return
+        g = SqlGen(r, self.into, False, False)
+        g.flat = self.flat
+        body = [g.stmt(2, False) for _ in range(r.randint(1, 3))]
+        body += [self.tstmt() for _ in range(r.randint(2, 4))]
+        rare = g.select_into(False) + g.collect() if self.into else \
+            g.perform(False) + " r := r || found::text;"
+        body.insert(r.randint(0, len(body)), "IF n = %d THEN %s END IF;" % (SQL_RARE, rare))
+        # a statement that always raises keeps what follows it unplanned, so
+        # most programs divide by what is never zero
+        keep = r.random() >= 0.8 and not self.flat
+        for a, b in (("(i - 4)", "(i + 4)"), ("(n - 4)", "(n + 4)"),
+                     ("1 / n ", "1 / (n + 1) ")):
+            if keep:
+                self.raising |= any(a in st for st in body)
+            else:
+                body = [st.replace(a, b) for st in body]
+        self.body = body
+        self.steps = self.make_steps()
+
+    def pstmt(self):
+        r = self.rng
+        return r.choice([
+            "IF n = %d THEN RETURN NULL; END IF;" % r.randint(1, 8),
+            "IF OLD.k > %d THEN h := h - OLD.k; END IF;" % r.randint(0, 9),
+            "h := h + n * %d + coalesce(NEW.k, 0);" % r.randint(2, 9),
+            "IF h / (n - %d) > 0 THEN h := h + 1; END IF;" % r.choice([3, 13, 14]),
+            "IF NEW.k < OLD.k THEN RETURN NULL; ELSIF h > %d THEN h := 0; END IF;" % r.randint(0, 20),
+            "NEW.k := coalesce(NEW.k, 0) + %d;" % r.randint(1, 9)])
+
+    def tstmt(self):
+        return self.rng.choice([
+            "r := r || TG_OP || coalesce(NEW.k::text, '-') || coalesce(OLD.v, '-');",
+            "IF TG_OP = 'UPDATE' THEN r := r || 'u' || coalesce(OLD.k::text, '-'); "
+            "ELSIF TG_OP = 'DELETE' THEN r := r || 'd'; ELSE r := r || 'i'; END IF;",
+            "IF TG_WHEN = 'BEFORE' THEN r := r || 'b'; ELSE r := r || 'a'; END IF;",
+            "NEW.v := coalesce(NEW.v, '-') || TG_OP || r;",
+            "IF TG_OP <> 'DELETE' THEN NEW.k := coalesce(NEW.k, 0) + length(r); END IF;",
+            "NEW.v := NULL;",
+            "IF TG_LEVEL = 'ROW' AND TG_OP <> 'DELETE' THEN r := r || coalesce(NEW.v, '-'); END IF;",
+            "SELECT count(*)::int INTO ix FROM sq_t WHERE a <= coalesce(NEW.k, OLD.k, 0) % 9 "
+            "AND b <> TG_OP; r := r || ix;",
+            "PERFORM sq_noisy(coalesce(NEW.k, OLD.k, 0));",
+            "r := r || format('%s:%s', TG_TABLE_NAME, coalesce(NEW.v, OLD.v));",
+            "r := r || TG_NARGS || coalesce(TG_ARGV[0], '-');",
+            "CASE WHEN TG_OP = 'INSERT' THEN r := r || '1'; WHEN TG_OP = 'UPDATE' THEN "
+            "r := r || '2'; ELSE r := r || '3'; END CASE;"])
+
+    def sig(self):
+        return "()"
+
+    def function(self):
+        if self.plain:
+            return ("CREATE FUNCTION f() RETURNS trigger LANGUAGE :lang AS $f$\nDECLARE\n"
+                    "  n integer := coalesce(NEW.k, OLD.k, 0);\n  h integer := 1;\nBEGIN\n"
+                    "  %s\n  IF NEW.k IS NULL THEN RETURN OLD; END IF;\n  RETURN NEW;\nEND\n"
+                    "$f$;\n" % "\n  ".join(self.body))
+        o = ("CREATE FUNCTION f() RETURNS trigger LANGUAGE :lang AS $f$\nDECLARE\n"
+             "  r text := '';\n  i integer;\n"
+             "  tx text; ty text; ix integer; iy integer; big bigint; nn integer NOT NULL := 1;\n"
+             "  n integer := abs(coalesce(NEW.k, OLD.k, 0)) % 12;\n  h integer := 1;\n"
+             "  t text := coalesce(NEW.v, OLD.v, 'x');\nBEGIN\n")
+        for st in self.body:
+            o += "  %s\n" % st
+        return o + ("  RAISE NOTICE 'tr % % %', TG_OP, TG_WHEN, r;\n"
+                    "  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;\n  RETURN NEW;\nEND\n$f$;\n")
+
+    def wrapper(self):
+        return ""
+
+    def setup(self):
+        return SqlProgram.setup(self) + "CREATE TABLE tr_t (k int, v text);\n"
+
+    def tdef(self):
+        r = self.rng
+        level = r.choice(["ROW", "ROW", "STATEMENT"])
+        ops = [o for o in TRIG_OPS if r.random() < 0.6] or [r.choice(TRIG_OPS)]
+        if level == "STATEMENT" and r.random() < 0.3:
+            ops.append("TRUNCATE")
+        return "%s %s ON tr_t FOR EACH %s EXECUTE FUNCTION f('a', 'b z');" % (
+            r.choice(["BEFORE", "AFTER"]), " OR ".join(ops), level)
+
+    def drive(self):
+        r = self.rng
+        dump = "SELECT coalesce(string_agg(x::text, ' ' ORDER BY x.k, x.v), '-') FROM tr_t x;"
+        return r.choice([
+            "INSERT INTO tr_t SELECT g, (ARRAY['row3', 'x', 'row1'])[1 + g %% 3] "
+            "FROM generate_series(1, %d) g;" % r.randint(2, 6),
+            "INSERT INTO tr_t VALUES (%d, 'r'), (21, 'rr'), (NULL, NULL);" % SQL_RARE,
+            "UPDATE tr_t SET v = v || 'u' WHERE k % 2 = 0;",
+            "UPDATE tr_t SET k = k + 1 WHERE k < 5;",
+            "DELETE FROM tr_t WHERE k > 8;",
+            "DELETE FROM tr_t WHERE k = 1;",
+            "TRUNCATE tr_t;"]) + "\n" + dump
+
+    def between(self):
+        return self.rng.choice([
+            "CREATE OR REPLACE TRIGGER tr " + self.tdef(),
+            "CREATE OR REPLACE TRIGGER tr " + self.tdef(),
+            "DISCARD PLANS;",
+            "ANALYZE sq_t;",
+            "TRUNCATE sq_t; INSERT INTO sq_t SELECT i, 'row' || i FROM generate_series(1, 8) i; "
+            "ANALYZE sq_t;",
+            "ALTER TABLE tr_t ADD COLUMN IF NOT EXISTS z int;",
+            "ALTER TABLE tr_t DROP COLUMN IF EXISTS z;",
+            "SET plan_cache_mode = force_custom_plan;",
+            "SET plan_cache_mode = auto;"])
+
+    def warm(self):
+        """Each n under each event, a row a statement, so that an error stops
+        one row only and the branches are planned."""
+        for k in range(12):
+            yield "INSERT INTO tr_t VALUES (%d, '%s');" % (k, TRIG_VALUES[k % 3])
+        for k in range(12):
+            yield "UPDATE tr_t SET v = v WHERE k = %d;" % k
+        for k in range(12):
+            yield "DELETE FROM tr_t WHERE k = %d;" % k
+
+    def make_steps(self):
+        r = self.rng
+        st = ["@setup", "@create",
+              "CREATE TRIGGER tr BEFORE INSERT OR UPDATE OR DELETE ON tr_t FOR EACH ROW "
+              "EXECUTE FUNCTION f('a', 'b z');"]
+        st.extend(self.warm())
+        st.extend(self.warm())
+        for _ in range(r.randint(8, 14)):
+            if r.random() < 0.5:
+                st.append(self.between())
+            st.append(self.drive())
+        st.append("INSERT INTO tr_t VALUES (%d, 'r'), (%d, 's');" % (SQL_RARE, SQL_RARE + 1))
+        st.append("UPDATE tr_t SET v = v || 'w';")
+        st.append("DELETE FROM tr_t WHERE k % 3 = 0;")
+        st.append("SELECT coalesce(string_agg(x::text, ' ' ORDER BY x.k, x.v), '-') FROM tr_t x;")
+        # the plans that the DDL above made stale are made again, and the
+        # function is then run compiled
+        st.append("CREATE OR REPLACE TRIGGER tr BEFORE INSERT OR UPDATE OR DELETE ON tr_t "
+                  "FOR EACH ROW EXECUTE FUNCTION f('a', 'b z');")
+        st.append("DELETE FROM tr_t;")
+        st.extend(self.warm())
+        st.extend(self.warm())
+        st.append("SELECT coalesce(string_agg(x::text, ' ' ORDER BY x.k, x.v), '-') FROM tr_t x;")
+        return st
+
+
+def main_trig(args):
+    tally = Counter()
+    failed = False
+    for i in range(args.start, args.start + args.n):
+        seed = "%d:%d" % (args.seed, i)
+        prog = TrigProgram(seed)
+        a, b = run_pair(args, prog)
+        verdict, step = compare(args, prog, a, b, tally)
+        tally[verdict] += 1
+        m = re.search(r"@@ status\n(.*)", b, re.S)
+        st = m.group(1).strip().split("\n")[0].split("|") if m else []
+        if len(st) == 7:
+            tally["compiled"] += int(st[2]) > 0
+            tally["deopts"] += int(st[4])
+            tally["waiting"] += st[6] == "waiting"
+            tally["flat-waiting"] += st[6] == "waiting" and prog.flat
+            tally["declined"] += st[0] == "declined"
+            tally["ends-compiled"] += st[6] == "compiled"
+        tally["raising"] += prog.raising
+        tally["flat"] += prog.flat
+        if args.v or verdict != "equal":
+            print("seed %s: %s%s" % (seed, verdict, "" if step is None else " at step %d" % step))
+        if verdict in ("MISMATCH", "PERMISSIVE"):
+            failed = True
+            f = os.path.join(args.out, "fuzz-%s.txt" % seed.replace(":", "-"))
+            with open(f, "w") as fh:
+                fh.write("-- %s at step %s, seed %s, opt level %s\n== plpgsql script\n%s"
+                         "== plpgsql_jit script\n%s== plpgsql output\n%s\n"
+                         "== plpgsql_jit output\n%s\n"
+                         % (verdict, step, seed, args.opt_level, script(prog, "plpgsql"),
+                            script(prog, "plpgsql_jit", True), a, b))
+            print("  program and outputs: %s" % f)
+    flat, flat_waiting = tally["flat"], tally["flat-waiting"]
+    print("pj_fuzz trig: seed=%d programs=%d opt_level=%s equal=%d permissive=%d mismatch=%d "
+          "compiled=%d (%.1f%%) ends compiled=%d, deopts=%d, waiting=%d (%.1f%%), declined=%d"
+          % (args.seed, args.n, args.opt_level, tally["equal"], tally["PERMISSIVE"],
+             tally["MISMATCH"], tally["compiled"], 100.0 * tally["compiled"] / max(args.n, 1),
+             tally["ends-compiled"], tally["deopts"], tally["waiting"],
+             100.0 * tally["waiting"] / max(args.n, 1), tally["declined"]))
+    if tally["compiled"] < args.floor_trig * args.n:
+        print("pj_fuzz: trigger programs that ran compiled below the floor of %.0f%%"
+              % (100 * args.floor_trig))
+        failed = True
+    if args.n >= 50 and not tally["deopts"]:
+        print("pj_fuzz: no trigger program deopted")
+        failed = True
+    print("  programs whose every arm runs: %d (%.1f%%), ending waiting: %d (%.1f%%); "
+          "the others: %d (of them %d keep a raising divisor), ending waiting: %d"
+          % (flat, 100.0 * flat / max(args.n, 1), flat_waiting,
+             100.0 * flat_waiting / max(flat, 1), args.n - flat, tally["raising"],
+             tally["waiting"] - flat_waiting))
+    if flat < args.floor_flat * args.n:
+        print("pj_fuzz: trigger programs whose every arm runs below the floor of %.0f%%"
+              % (100 * args.floor_flat))
+        failed = True
+    if flat_waiting > args.ceil_waiting * flat:
+        print("pj_fuzz: trigger programs whose every arm runs that end waiting "
+              "above the ceiling of %.0f%%" % (100 * args.ceil_waiting))
+        failed = True
+    if tally["waiting"] > 0.1 * args.n:
+        print("pj_fuzz: trigger programs that end waiting above the overall ceiling of 10%")
         failed = True
     return 1 if failed else 0
 
@@ -3089,7 +3365,7 @@ def main():
                     help="more PGOPTIONS of every session, e.g. -c plllvm.ops=backend")
     ap.add_argument("--out", default="results-fuzz")
     ap.add_argument("--floor", type=float, default=0.5)
-    ap.add_argument("--mode", choices=["flat", "rec", "ref", "elem", "sql", "dml", "fors", "row"], default="flat")
+    ap.add_argument("--mode", choices=["flat", "rec", "ref", "elem", "sql", "dml", "fors", "trig", "row"], default="flat")
     ap.add_argument("--cx", action="store_true", help="CASE and SELECT INTO (flat, ref)")
     ap.add_argument("--floor-cx", type=float, default=0.15, dest="floor_cx")
     ap.add_argument("--floor-elem", type=float, default=0.9, dest="floor_elem")
@@ -3101,6 +3377,9 @@ def main():
     ap.add_argument("--floor-fors-rec", type=float, default=0.4, dest="floor_fors_rec")
     ap.add_argument("--floor-row", type=float, default=0.6, dest="floor_row")
     ap.add_argument("--floor-recover", type=float, default=0.9, dest="floor_recover")
+    ap.add_argument("--floor-trig", type=float, default=0.6, dest="floor_trig")
+    ap.add_argument("--ceil-waiting", type=float, default=0.02, dest="ceil_waiting")
+    ap.add_argument("--floor-flat", type=float, default=0.5, dest="floor_flat")
     ap.add_argument("--debug-inject", dest="debug_inject", default=None,
                     help="value of plllvm.debug_inject for the sessions")
     ap.add_argument("-v", action="store_true")
@@ -3129,6 +3408,10 @@ def main():
         if args.cx:
             ap.error("--cx is for flat and ref programs")
         sys.exit(main_sql(args))
+    if args.mode == "trig":
+        if args.cx:
+            ap.error("--cx is for flat and ref programs")
+        sys.exit(main_trig(args))
     if args.mode == "row":
         if args.cx:
             ap.error("--cx is for flat and ref programs")
