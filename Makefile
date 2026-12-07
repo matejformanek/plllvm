@@ -605,7 +605,7 @@ installcheck-plpgsql-pj: port-ok
 	  cp -r $(PJPL)/$$m $(PJPL)/$$m-back && \
 	  for f in $(PJPL)/$$m-back/*/results/*.out; do $(PJPL_BACK) $$f > $$f.tmp && mv $$f.tmp $$f; done; \
 	  diff -r -x regression.out -x regression.diffs -x compiled.txt -x '*.diff' $(PJPL)/base $(PJPL)/$$m-back \
-	    | sed "s#$(PJPL)/##g; s#$$m-back#MODE#g" > $(PJPL)/$$m.diff; \
+	    | sed "s#$(PJPL)/##g; s#$$m-back#MODE#g; s#'\*\.diff'#*.diff#" > $(PJPL)/$$m.diff; \
 	  grep -v '^#' tools/plpgsql_pj_allowed.diff | diff - $(PJPL)/$$m.diff > /dev/null || \
 	    { echo "installcheck-plpgsql-pj: $$m differs from base, see $(PJPL)/$$m.diff" >&2; rc=1; }; \
 	done; exit $$rc
