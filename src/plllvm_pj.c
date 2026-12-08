@@ -39,10 +39,10 @@
 #include "catalog/objectaccess.h"
 #include "catalog/pg_proc.h"
 #include "commands/trigger.h"
-#include "common/hashfn.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "plpgsql.h"
+#include "port/pg_bitutils.h"
 #include "portability/instr_time.h"
 #include "storage/proc.h"
 #include "utils/acl.h"
@@ -183,11 +183,20 @@ typedef struct PjRoute
 	PjEntry    *e;
 } PjRoute;
 
+/*
+ * One multiply (by 2^32 over the golden ratio, Fibonacci hashing), as the
+ * lookup is on the path of every call.  simplehash takes the low bits, so the
+ * high ones are folded into them.  Collation and trigger are XORed, so (c, t)
+ * and (c ^ t, 0) collide: that costs a probe, never a wrong route.
+ */
 static inline uint32
 route_hash_key(PjRouteKey key)
 {
-	return hash_combine(murmurhash32(key.fn_oid),
-						murmurhash32(key.collation ^ key.trigger));
+	uint32		h;
+
+	h = (key.fn_oid ^ pg_rotate_left32(key.collation ^ key.trigger, 16)) *
+		0x9E3779B1U;
+	return h ^ (h >> 15);
 }
 
 static inline bool
@@ -306,14 +315,10 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 {
 	if (unlikely(call_handler_p == NULL))
 		load_plpgsql();
-	plllvm_pj_count.calls++;
 
 	if (!plllvm_plpgsql_jit)
-		return plain(fcinfo);
-
-	if (plllvm_plpgsql_foreign_plugin())
 	{
-		plllvm_pj_count.plugin_fallbacks++;
+		plllvm_pj_count.calls++;
 		return plain(fcinfo);
 	}
 
@@ -325,6 +330,10 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 	 * holds for the key (cached_function_compile), so the route is taken only
 	 * when the function is in fn_extra, or there is none and the route was
 	 * made from a call with none.
+	 *
+	 * The route is asked before the foreign plugin: a routed call goes to
+	 * plpgsql_call_handler(), as it would with a plugin, whose callbacks run
+	 * in there.
 	 */
 	if (routes != NULL)
 	{
@@ -343,8 +352,7 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 				if (PJ_ORACLE)
 					route_verify(fcinfo, e);
 
-				plllvm_pj_count.interpreted_calls++;
-				plllvm_pj_count.declines++;
+				/* the other counters get it in plllvm_pj_read_counters() */
 				plllvm_pj_count.routed++;
 				e->calls++;
 				return call_handler_p(fcinfo);
@@ -352,7 +360,28 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 		}
 	}
 
+	plllvm_pj_count.calls++;
+	if (plllvm_plpgsql_foreign_plugin())
+	{
+		plllvm_pj_count.plugin_fallbacks++;
+		return plain(fcinfo);
+	}
+
 	return slow(fcinfo);
+}
+
+/*
+ * The counters as plllvm_pj_stats() shows them.  A routed call is counted in
+ * "routed" alone, to write one counter on its path; it is one of "calls",
+ * "interpreted_calls" and "declines" too.
+ */
+void
+plllvm_pj_read_counters(plllvm_pj_counters *c)
+{
+	*c = plllvm_pj_count;
+	c->calls += c->routed;
+	c->interpreted_calls += c->routed;
+	c->declines += c->routed;
 }
 
 /*
@@ -399,9 +428,9 @@ slow(FunctionCallInfo fcinfo)
 
 /*
  * PL/pgSQL, for a call that the function's own handler does not look at: the
- * switch is off, or another plugin is installed.  A compiled frame of the
- * function may be running, though, and then its expressions are marked as for
- * any other call from inside it.
+ * switch is off, or another plugin is installed and the function has no route.
+ * A compiled frame of the function may be running, though, and then its
+ * expressions are marked as for any other call from inside it.
  */
 static inline Datum
 plain(FunctionCallInfo fcinfo)

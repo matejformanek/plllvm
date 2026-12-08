@@ -35,7 +35,11 @@ struct PLpgSQL_expr;
 struct PLpgSQL_execstate;
 struct PLpgSQL_plugin;
 
-/* per backend; plllvm_pj_stats() */
+/*
+ * Per backend; plllvm_pj_stats().  calls, interpreted_calls and declines
+ * leave out the routed calls (routed itself includes them): read them through
+ * plllvm_pj_read_counters().
+ */
 typedef struct plllvm_pj_counters
 {
 	int64		calls;
@@ -415,6 +419,7 @@ typedef struct PjHarvest
 } PjHarvest;
 
 extern plllvm_pj_counters plllvm_pj_count;
+extern void plllvm_pj_read_counters(plllvm_pj_counters *c);
 extern int	plllvm_pj_infos(Oid fn, plllvm_pj_info **infos);
 extern char *plllvm_pj_ir_text(Oid fn);
 extern uint64 plllvm_pj_exec_epoch(void);
