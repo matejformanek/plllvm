@@ -2216,7 +2216,9 @@ class SqlGen:
         default).  The keys 21 and up are the statements' own, and the rows 1
         and 2 are never deleted, so that a STRICT one finds its row in every
         call and does not leave the statements after it unplanned.  A RAISING
-        one stands where only an edge call goes."""
+        one stands where only an edge call goes.  An append to b keeps the first
+        40 characters: in loops one row is appended to thousands of times, call
+        after call, and the programs copy b into their result."""
         r = self.r
         v = "i" if loop else "n"
         k = "1 + abs(%s) %% 5" % v      # a key that has a row, at first
@@ -2232,9 +2234,9 @@ class SqlGen:
         if x < 0.12:
             return "INSERT INTO sq_w VALUES (%s + 20, 'i' || %s, DEFAULT) ON CONFLICT DO NOTHING;" % (v, v)
         if x < 0.20:
-            return "INSERT INTO sq_w VALUES (%s + 20, t, DEFAULT) ON CONFLICT (a) DO UPDATE SET b = sq_w.b || t;" % v
+            return "INSERT INTO sq_w VALUES (%s + 20, t, DEFAULT) ON CONFLICT (a) DO UPDATE SET b = left(sq_w.b || t, 40);" % v
         if x < 0.30:
-            return "UPDATE sq_w SET b = b || 'u' WHERE a = %s;" % v
+            return "UPDATE sq_w SET b = left(b || 'u', 40) WHERE a = %s;" % v
         if x < 0.38:
             return "UPDATE sq_w SET c = c + 1 WHERE a > %s AND b <> t;" % v
         if x < 0.46:
