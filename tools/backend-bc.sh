@@ -37,7 +37,7 @@ check() {
 		{ echo "PG_SRC has catversion $hc, the installation another"; return 1; }
 	sum=`cd "$BB_PG_SRC/src/backend" && cat $SRCS | sha256`
 	[ -n "$sum" ] && [ "$sum" = "$PG_BACKEND_SHA256" ] ||
-		{ echo "int.c, int8.c and float.c of PG_SRC are not those of PG_PIN (sha256 ${sum:-unknown})"; return 1; }
+		{ echo "`for f in $SRCS; do basename $f; done | tr '\n' ' '`of PG_SRC are not those of PG_PIN (sha256 ${sum:-unknown})"; return 1; }
 	ID="postgresql $have files of $PG_COMMIT sha256 $sum"
 }
 

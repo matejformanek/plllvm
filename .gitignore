@@ -32,3 +32,4 @@ regression.out
 /results-plpgsql-pj/
 /results-verify.log
 /results-fuzz/
+/src/plllvm_backend_stamp.h

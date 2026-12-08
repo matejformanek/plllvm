@@ -62,6 +62,7 @@ REGRESS_OPTS = --dbname=$(PL_TESTDB)
 
 EXTRA_CLEAN = stage results-plpgsql src/plllvm_types.bc src/plllvm_types_stale.bc \
 	src/plllvm_backend.bc src/plllvm_backend.d src/plllvm_backend.choice \
+	src/plllvm_backend_stamp.h src/plllvm_types_backend.bc \
 	src/plllvm_backend.info src/plllvm_backend_stale.bc src/plllvm_backend_corrupt.bc src/plllvm_backend_craft*.bc src/plllvm_backend_manifest*.bc src/plllvm_backend_mutant.bc
 
 # PGXS of a meson-built server has empty LLVM_* variables
@@ -91,7 +92,9 @@ THESIS_ROOT ?= $(abspath $(dir $(shell git rev-parse --path-format=absolute --gi
 PG_CONFIG ?= $(firstword $(wildcard $(THESIS_ROOT)/code/install-jit/bin/pg_config) pg_config)
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
-PG_SRC ?= $(THESIS_ROOT)/code
+# the PG_SRC of the build that made the bitcode, so that make install after it
+# needs no PG_SRC again
+PG_SRC ?= $(or $(shell sed -n 2p src/plllvm_backend.choice 2>/dev/null),$(THESIS_ROOT)/code)
 endif
 
 # C++ code inside, link with the C++ compiler (as src/backend/jit/llvm)
@@ -136,10 +139,16 @@ src/plllvm_types.bc: $(PLLLVM_TYPES_SRCS)
 # PostgreSQL's flags and the stamp of plllvm_backend_bc.c.  Where it cannot be
 # built, make stops with the reason and the way out: PLLLVM_BACKEND_BC=none
 # builds without it, and the helpers call the server's own functions as they
-# are (exact, slower; a session reports it).  The choice is remembered in
+# are (exact, slower; a session reports it).  The choice, and with the
+# bitcode the PG_SRC it was built from, are remembered in
 # src/plllvm_backend.choice until make clean, so that make install after
-# make PLLLVM_BACKEND_BC=none builds the same.  BACKEND_BC_WHY is empty when
-# the bitcode can be built.
+# make PLLLVM_BACKEND_BC=none, or after make PG_SRC=..., acts on the same.
+# BACKEND_BC_WHY is empty when the bitcode can be built.
+#
+# src/plllvm_backend_stamp.h tells plllvm_jit.o whether the build expects the
+# file and its sha256: a session checks the installed file against it before
+# LLVM reads it, as LLVM's reader crashes on some damaged files.  It is
+# written only when its content changes, and plllvm_jit.o depends on it.
 #
 PLLLVM_BACKEND_SRCS = utils/adt/int.c utils/adt/int8.c utils/adt/float.c
 BACKEND_PARTS = src/plllvm_backend.d
@@ -147,11 +156,9 @@ BACKEND_CHOICE_FILE = src/plllvm_backend.choice
 ifdef PLLLVM_BACKEND_BC
 BACKEND_CHOICE = $(PLLLVM_BACKEND_BC)
 else
-BACKEND_CHOICE := $(or $(shell cat $(BACKEND_CHOICE_FILE) 2>/dev/null),bitcode)
+BACKEND_CHOICE := $(or $(shell sed -n 1p $(BACKEND_CHOICE_FILE) 2>/dev/null),bitcode)
 endif
-ifneq ($(filter-out none bitcode,$(BACKEND_CHOICE)),)
-$(error PLLLVM_BACKEND_BC is none or bitcode, not $(BACKEND_CHOICE))
-endif
+BACKEND_STAMP_H = src/plllvm_backend_stamp.h
 # exported, so that no path needs quoting on a command line; in the server's
 # own tree (NO_PGXS) there is no installation to compare version and catalog
 # version with, and only the sha256 of the three files is checked
@@ -171,7 +178,7 @@ else
 BACKEND_BC_WHY := $(shell BB_PG_SRC='$(subst ','\'',$(PG_SRC))' BB_PG_VER='$(BB_PG_VER)' BB_CATHDR='$(BB_CATHDR)' BB_SRCS='$(PLLLVM_BACKEND_SRCS)' ./tools/backend-bc.sh check 2>&1)
 endif
 
-all: src/plllvm_backend.bc
+all: src/plllvm_backend.bc $(BACKEND_STAMP_H)
 
 ifeq ($(BACKEND_BC_WHY),)
 src/plllvm_backend.bc: $(wildcard $(addprefix $(PG_SRC)/src/backend/,$(PLLLVM_BACKEND_SRCS))) \
@@ -189,8 +196,8 @@ $(BACKEND_TEST_BCS): src/plllvm_backend.bc src/plllvm_types.bc
 installcheck: $(BACKEND_TEST_BCS)
 else
 src/plllvm_backend.bc: FORCE
-	@rm -f $@ src/plllvm_backend.info
 ifeq ($(BACKEND_CHOICE),none)
+	@rm -f $@ src/plllvm_backend.info
 	@echo "plllvm: no plllvm_backend.bc (PLLLVM_BACKEND_BC=none): the operators call the server's own functions as they are"
 else
 	@echo "plllvm: cannot build plllvm_backend.bc ($(BACKEND_BC_WHY)); give PG_SRC=<this server's source>, or PLLLVM_BACKEND_BC=none for slower operators (remembered until make clean)" >&2; exit 1
@@ -200,16 +207,24 @@ endif
 .PHONY: FORCE
 FORCE:
 
-# the choice, written when it changes, so that what depends on it rebuilds
+# the choice (and PG_SRC with the bitcode), written when it changes, and
+# checked here and not at parse time, so that make clean always works
 $(BACKEND_CHOICE_FILE): FORCE
-	@[ "`cat $@ 2>/dev/null`" = '$(BACKEND_CHOICE)' ] || echo '$(BACKEND_CHOICE)' > $@
+	@case '$(BACKEND_CHOICE)' in none|bitcode) ;; \
+	  *) echo "plllvm: PLLLVM_BACKEND_BC is none or bitcode, not '$(BACKEND_CHOICE)'" >&2; exit 1;; esac
+	@printf '%s\n%s\n' '$(BACKEND_CHOICE)' '$(if $(filter none,$(BACKEND_CHOICE)),,$(PG_SRC))' > $@.new; \
+	  if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
-all: $(BACKEND_CHOICE_FILE)
+# 0 or 1, and the checksum of the file built; replaced only when it changes
+$(BACKEND_STAMP_H): src/plllvm_backend.bc $(BACKEND_CHOICE_FILE)
+	@if [ "`sed -n 1p $(BACKEND_CHOICE_FILE)`" = none ]; then e=0; s=; \
+	else e=1; s=`if command -v shasum > /dev/null 2>&1; then shasum -a 256; else sha256sum; fi < src/plllvm_backend.bc | cut -d' ' -f1`; fi; \
+	printf '#define PLLLVM_BACKEND_EXPECTED %s\n#define PLLLVM_BACKEND_SHA256 "%s"\n' $$e "$$s" > $@.new; \
+	if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 # PGXS sets CPPFLAGS with override, so a plain += would be ignored
-src/plllvm_jit.o: override CPPFLAGS += -DPLLLVM_TYPES_VERSION=$(PLLLVM_TYPES_VERSION)U \
-	-DPLLLVM_BACKEND_EXPECTED=$(if $(filter none,$(BACKEND_CHOICE)),0,1)
-src/plllvm_jit.o: $(PLLLVM_TYPES_SRCS) $(BACKEND_CHOICE_FILE)
+src/plllvm_jit.o: override CPPFLAGS += -DPLLLVM_TYPES_VERSION=$(PLLLVM_TYPES_VERSION)U
+src/plllvm_jit.o: $(PLLLVM_TYPES_SRCS) $(BACKEND_STAMP_H)
 
 # the .bc of slightly different sources, for the plllvm_types test
 src/plllvm_types_stale.bc: $(PLLLVM_TYPES_SRCS)
@@ -228,15 +243,18 @@ uninstall: uninstall-types
 
 # the bitcode of the server's functions when it was built; an older installed
 # one is removed otherwise, or a session would load it (and so is the types
-# file of the copies of an older build)
+# file of the copies of an older build).  A file is replaced by a rename, so
+# that no session sees it missing or half written.
 install-types install-build-info: src/plllvm_backend.bc
 install-types: src/plllvm_types.bc
 	$(MKDIR_P) '$(DESTDIR)$(pkglibdir)/plllvm'
-	$(INSTALL_DATA) src/plllvm_types.bc '$(DESTDIR)$(pkglibdir)/plllvm/'
-	rm -f '$(DESTDIR)$(pkglibdir)/plllvm/'plllvm_types_*.bc \
-		'$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc'
-	[ ! -f src/plllvm_backend.bc ] || \
-	  $(INSTALL_DATA) src/plllvm_backend.bc '$(DESTDIR)$(pkglibdir)/plllvm/'
+	rm -f '$(DESTDIR)$(pkglibdir)/plllvm/'plllvm_types_*.bc
+	$(INSTALL_DATA) src/plllvm_types.bc '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc.new'
+	mv -f '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc.new' '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc'
+	if [ -f src/plllvm_backend.bc ]; then \
+	  $(INSTALL_DATA) src/plllvm_backend.bc '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc.new' && \
+	  mv -f '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc.new' '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc'; \
+	else rm -f '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc'; fi
 
 # ties an installation to its sources, for the benchmarks
 install-build-info: install-lib install-types
@@ -317,10 +335,14 @@ doctor: all
 stage: all
 	$(MKDIR_P) '$(STAGE)/share/extension' '$(STAGE)/lib/plllvm'
 	cp $(EXTENSION).control $(DATA) '$(STAGE)/share/extension/'
-	rm -f '$(STAGE)/lib/$(MODULE_big)$(DLSUFFIX)' '$(STAGE)/lib/plllvm/'*.bc
+	rm -f '$(STAGE)/lib/$(MODULE_big)$(DLSUFFIX)' '$(STAGE)/lib/plllvm/'plllvm_types_*.bc
 	cp $(MODULE_big)$(DLSUFFIX) '$(STAGE)/lib/'
-	cp src/plllvm_types.bc '$(STAGE)/lib/plllvm/'
-	[ ! -f src/plllvm_backend.bc ] || cp src/plllvm_backend.bc '$(STAGE)/lib/plllvm/'
+	cp src/plllvm_types.bc '$(STAGE)/lib/plllvm/plllvm_types.bc.new'
+	mv -f '$(STAGE)/lib/plllvm/plllvm_types.bc.new' '$(STAGE)/lib/plllvm/plllvm_types.bc'
+	if [ -f src/plllvm_backend.bc ]; then \
+	  cp src/plllvm_backend.bc '$(STAGE)/lib/plllvm/plllvm_backend.bc.new' && \
+	  mv -f '$(STAGE)/lib/plllvm/plllvm_backend.bc.new' '$(STAGE)/lib/plllvm/plllvm_backend.bc'; \
+	else rm -f '$(STAGE)/lib/plllvm/plllvm_backend.bc'; fi
 
 cluster-init: port-ok
 	$(MKDIR_P) '$(dir $(PLLLVM_DATA))'
@@ -496,7 +518,7 @@ installcheck-pj-opt:
 # may fault
 BACKEND_MUTANTS = int4mul float8pl dtoi4 errsave
 
-.PHONY: check-backend-mutation
+.PHONY: check-backend-mutation check-backend-install
 
 check-backend-mutation: port-ok src/plllvm_backend.bc
 	@case "$(origin PLLLVM_PORT):$(PLLLVM_PORT)" in file:*|*:|*:544[2-5]) \
@@ -520,6 +542,17 @@ check-backend-mutation: port-ok src/plllvm_backend.bc
 	  done; \
 	  [ $$m = real ] || [ $$killed = 1 ] || { echo "mutant $$m survives every suite"; rc=1; }; \
 	done; exit $$rc
+
+# What an installation can get wrong, on the staged one: the bitcode missing
+# (a WARNING if the build made it, a LOG line if not) and, with it, one bit of
+# it flipped (a WARNING, and no crash of LLVM's reader).  Throwaway cluster
+# only: it changes ./stage for the length of the run.
+check-backend-install: port-ok stage
+	@case "$(origin PLLLVM_PORT):$(PLLLVM_PORT)" in file:*|*:|*:544[2-5]) \
+	  echo "check-backend-install needs the PLLLVM_PORT of a throwaway cluster" >&2; \
+	  exit 1;; esac
+	sh tools/backend-install-check.sh '$(bindir)/psql' $(PLLLVM_PORT) '$(STAGE)/lib/plllvm/plllvm_backend.bc' \
+	  $(if $(BACKEND_BC_WHY),none,bitcode)
 
 # The edge cases of the operators (host API, Stage 1, plpgsql_jit) at the opt
 # levels 0, 2 and 3, with the server's own bitcode and without it
@@ -613,9 +646,8 @@ installcheck-plpgsql-pj: port-ok
 # The optimized IR of plpgsql_jit loop and is_prime against the hand-written
 # kernels: no local slot, no call but the poll, at most 1.5 times the
 # instructions of the loop.  OPS_PGOPTIONS reaches the sessions of this and of
-# the fuzzer, e.g. -c plllvm.backend_bc_path=none.  The operators must be the
-# server's own, inlined, and none may be left as a call, so there is nothing
-# to check without the bitcode.
+# the fuzzer.  The operators must be the server's own, inlined, and none may
+# be left as a call, so there is nothing to check without the bitcode.
 check-pj-ir: port-ok
 	@if [ -n '$(BACKEND_BC_WHY)' ]; then \
 	  echo 'check-pj-ir: skipped, no backend bitcode ($(BACKEND_BC_WHY))'; \
@@ -781,6 +813,7 @@ verify: port-ok
 	  [ $$t != pgindent ] || step git diff --exit-code; \
 	done; \
 	$(if $(BACKEND_BC_WHY),,step $(MAKE) check-backend-mutation;) \
+	step $(MAKE) check-backend-install; \
 	step $(MAKE) cluster-stop; \
 	exit $$fail
 

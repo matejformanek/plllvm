@@ -48,6 +48,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "jit/jit.h"
 #include "nodes/pg_list.h"
 #include "portability/instr_time.h"
@@ -58,10 +60,12 @@
 #include "plllvm.h"
 #include "plllvm_jit.h"
 
-/* 1 when the build made plllvm_backend.bc, 0 for PLLLVM_BACKEND_BC=none */
-#ifndef PLLLVM_BACKEND_EXPECTED
-#error "PLLLVM_BACKEND_EXPECTED is set by the Makefile"
-#endif
+/*
+ * PLLLVM_BACKEND_EXPECTED: 1 when the build made plllvm_backend.bc, 0 for
+ * PLLLVM_BACKEND_BC=none; PLLLVM_BACKEND_SHA256: that file's sha256.  Written
+ * by the Makefile.
+ */
+#include "plllvm_backend_stamp.h"
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
@@ -157,8 +161,10 @@ static bool compile(plllvm_jit_kind kind, Oid owner_oid, Oid collation,
 					const plllvm_path *path, int nargs, const char *ir,
 					int opt_level, plllvm_jit_result *result);
 static void bc_locate(char *path, const char *setting, const char *file);
-static int	bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
-					LLVMContextRef *ctx, LLVMModuleRef *mod, char **error);
+static int	bc_read(const char *path, const char *name, const char *sha256,
+					LLVMMemoryBufferRef *copy, LLVMContextRef *ctx,
+					LLVMModuleRef *mod, char **error);
+static bool sha256_matches(const char *data, size_t len, const char *hex);
 static char *stamp_layout_check(LLVMModuleRef mod, const char *major_name,
 								const char *layout_name, unsigned llvm_major);
 static char *backend_manifest(LLVMModuleRef mod);
@@ -307,7 +313,7 @@ plllvm_jit_session_ensure(void)
 
 	LLVMGetVersion(&major, &minor, &patch);
 
-	read_result = bc_read(path, "plllvm_types.bc", &session.types_bc, &context,
+	read_result = bc_read(path, "plllvm_types.bc", NULL, &session.types_bc, &context,
 						  &mod, &read_error);
 	if (read_result == 1)
 		open_error = read_error;
@@ -726,10 +732,38 @@ bc_locate(char *path, const char *setting, const char *file)
  * reason the file could not be read, or 2 with *error why it does not parse
  * or verify.  *copy is kept by the caller, *ctx and *mod (of a 0) are
  * disposed by it.
+ *
+ * With sha256 (hex) the bytes of the copy must have that checksum before LLVM
+ * sees them: its reader crashes the process on some damaged files (a flipped
+ * bit in a function block), so a file that is read by default, from the
+ * installation, is checked against what the build made.  Returns 3, with
+ * nothing to dispose, when it differs.
  */
+static bool
+sha256_matches(const char *data, size_t len, const char *hex)
+{
+	pg_cryptohash_ctx *c = pg_cryptohash_create(PG_SHA256);
+	uint8		sum[PG_SHA256_DIGEST_LENGTH];
+	char		got[2 * PG_SHA256_DIGEST_LENGTH + 1];
+	bool		ok;
+
+	if (c == NULL)
+		elog(ERROR, "out of memory");
+	ok = pg_cryptohash_init(c) == 0 &&
+		pg_cryptohash_update(c, (const uint8 *) data, len) == 0 &&
+		pg_cryptohash_final(c, sum, sizeof(sum)) == 0;
+	pg_cryptohash_free(c);
+	if (!ok)
+		return false;
+	for (int i = 0; i < PG_SHA256_DIGEST_LENGTH; i++)
+		snprintf(got + 2 * i, 3, "%02x", sum[i]);
+	return strcmp(got, hex) == 0;
+}
+
 static int
-bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
-		LLVMContextRef *ctx, LLVMModuleRef *mod, char **error)
+bc_read(const char *path, const char *name, const char *sha256,
+		LLVMMemoryBufferRef *copy, LLVMContextRef *ctx, LLVMModuleRef *mod,
+		char **error)
 {
 	LLVMMemoryBufferRef buf;
 	char	   *msg;
@@ -745,6 +779,13 @@ bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
 													  LLVMGetBufferSize(buf),
 													  name);
 	LLVMDisposeMemoryBuffer(buf);
+
+	if (sha256 != NULL &&
+		!sha256_matches(LLVMGetBufferStart(*copy), LLVMGetBufferSize(*copy), sha256))
+	{
+		LLVMDisposeMemoryBuffer(*copy);
+		return 3;
+	}
 
 	diag_error_clear();
 	*ctx = LLVMContextCreate();
@@ -1624,6 +1665,8 @@ backend_load(unsigned llvm_major)
 
 	if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
 		state = pstrdup("none: plllvm.backend_bc_path is none");
+	else if (!explicit && !PLLLVM_BACKEND_EXPECTED)
+		state = pstrdup("none: built with PLLLVM_BACKEND_BC=none");
 	else
 		bc_locate(path, plllvm_backend_bc_path, "plllvm/plllvm_backend.bc");
 
@@ -1631,10 +1674,8 @@ backend_load(unsigned llvm_major)
 	{
 		if (explicit)
 			state = psprintf("refused: could not read the file, %s", strerror(errno));
-		else if (PLLLVM_BACKEND_EXPECTED)
-			state = pstrdup("refused: plllvm_backend.bc is missing from the installation");
 		else
-			state = pstrdup("none: built with PLLLVM_BACKEND_BC=none");
+			state = pstrdup("refused: plllvm_backend.bc is missing from the installation");
 	}
 	/* LLVM would read a FIFO or a device forever */
 	else if (state == NULL && !S_ISREG(st.st_mode))
@@ -1642,9 +1683,13 @@ backend_load(unsigned llvm_major)
 
 	if (state == NULL)
 	{
-		read_result = bc_read(path, "plllvm_backend.bc", &copy, &ctx, &mod, &why);
+		read_result = bc_read(path, "plllvm_backend.bc",
+							  explicit ? NULL : PLLLVM_BACKEND_SHA256,
+							  &copy, &ctx, &mod, &why);
 		if (read_result == 1)
 			state = psprintf("refused: could not read the file, %s", why);
+		else if (read_result == 3)
+			state = pstrdup("refused: the installed file is not the one the build made (sha256 differs)");
 		else if (read_result == 2)
 			state = psprintf("refused: could not parse the file, %s", why ? why : "unknown error");
 		else
@@ -1698,7 +1743,7 @@ backend_load(unsigned llvm_major)
 				state = psprintf("refused: %s", why);
 			LLVMDisposeModule(mod);
 		}
-		if (read_result != 1)
+		if (read_result == 0 || read_result == 2)
 		{
 			LLVMDisposeMemoryBuffer(copy);
 			diag_error_clear();
