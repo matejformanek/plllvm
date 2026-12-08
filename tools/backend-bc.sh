@@ -23,7 +23,9 @@ mode=$1
 OUT=$2
 
 sha256() {
-	if command -v shasum > /dev/null 2>&1; then shasum -a 256; else sha256sum; fi | cut -d' ' -f1
+	if command -v shasum > /dev/null 2>&1; then shasum -a 256
+	elif command -v sha256sum > /dev/null 2>&1; then sha256sum
+	else echo "neither shasum nor sha256sum is installed" >&2; return 1; fi | cut -d' ' -f1
 }
 
 check() {
@@ -35,6 +37,8 @@ check() {
 	hc=`awk '/define CATALOG_VERSION_NO/ {print $3}' "$BB_PG_SRC/src/include/catalog/catversion.h"`
 	[ -z "$BB_CATHDR" ] || [ "$hc" = "`awk '/define CATALOG_VERSION_NO/ {print $3}' "$BB_CATHDR"`" ] ||
 		{ echo "PG_SRC has catversion $hc, the installation another"; return 1; }
+	command -v shasum > /dev/null 2>&1 || command -v sha256sum > /dev/null 2>&1 ||
+		{ echo "neither shasum nor sha256sum is installed"; return 1; }
 	sum=`cd "$BB_PG_SRC/src/backend" && cat $SRCS | sha256`
 	[ -n "$sum" ] && [ "$sum" = "$PG_BACKEND_SHA256" ] ||
 		{ echo "`for f in $SRCS; do basename $f; done | tr '\n' ' '`of PG_SRC are not those of PG_PIN (sha256 ${sum:-unknown})"; return 1; }

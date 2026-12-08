@@ -840,7 +840,7 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `plllvm_types.bc` are hashed before LLVM parses them and must have the
   sha256 the build recorded in `src/plllvm_backend_stamp.h` (LLVM's reader
   crashes the process on some damaged files, such as one flipped bit in a
-  function block; a damaged types file is an ERROR, a damaged backend file a
+  function block; a damaged types file is an ERROR (SQLSTATE XX001), a damaged backend file a
   WARNING). A file named by `plllvm.types_bc_path` or `plllvm.backend_bc_path`
   is not hashed: the settings are superuser-only and the tests need them. The installation replaces the files
   by a rename, so no session sees one missing or half written. The file is

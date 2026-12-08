@@ -58,7 +58,7 @@ trap restore EXIT
 types_cases() {
 	for off in $FLIP_TYPES; do
 		flip "$TY" "$TY.orig" "$off"
-		expect "types bit flipped at $off" "`run`" 'ERROR:.*sha256 differs' '!terminated|server closed|connection to server'
+		expect "types bit flipped at $off" "`run`" 'ERROR:.*does not match this build of plllvm' 'sha256 differs' '!terminated|server closed|connection to server'
 	done
 	cp "$TY.orig" "$TY"
 }

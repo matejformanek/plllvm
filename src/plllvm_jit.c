@@ -278,6 +278,7 @@ plllvm_jit_session_ensure(void)
 	int			read_result;
 	char	   *read_error;
 	char	   *open_error = NULL;
+	bool		types_mismatch = false;
 	char	   *shown;
 	bool		parse_failed = false;
 	char	   *parse_error = NULL;
@@ -320,7 +321,7 @@ plllvm_jit_session_ensure(void)
 	if (read_result == 1)
 		open_error = read_error;
 	else if (read_result == 3)
-		open_error = pstrdup("the file is not the one the build made (sha256 differs)");
+		types_mismatch = true;
 	else
 	{
 		parse_failed = read_result == 2;
@@ -355,13 +356,20 @@ plllvm_jit_session_ensure(void)
 
 	plllvm_leave_fatal_on_oom();
 
-	if (open_error != NULL || parse_failed || incompatible != NULL ||
-		jit_error != NULL)
+	if (open_error != NULL || types_mismatch || parse_failed ||
+		incompatible != NULL || jit_error != NULL)
 	{
 		MemoryContextReset(plllvm_jit_cxt);
 		memset(&session, 0, sizeof(session));
 
-		if (open_error != NULL)
+		if (types_mismatch)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("plllvm types file \"%s\" does not match this build of plllvm",
+							plllvm_display_path(path)),
+					 errdetail("Its sha256 differs from the one recorded when plllvm was built."),
+					 errhint("Reinstall plllvm with make install, or set plllvm.types_bc_path.")));
+		else if (open_error != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_FILE),
 					 errmsg("could not open plllvm types file \"%s\": %s",
