@@ -1,11 +1,11 @@
 #!/bin/sh
-# The bitcode of the server's operator functions, for plllvm.ops = backend.
+# The bitcode of the server's operator functions, which plllvm_types.bc's helpers call.
 #
 #   backend-bc.sh check            print why plllvm_backend.bc cannot be built, or nothing
 #   backend-bc.sh build OUT        build OUT (and src/plllvm_backend.info) from $BB_PG_SRC
 #   backend-bc.sh variant OUT NAME a bad file for the plllvm_backend test, made from
-#                                  the built ones: stale, corrupt, craft1..craft5,
-#                                  manifest1..manifest5 (the types file)
+#                                  the built ones: stale, corrupt, craft1..craft10,
+#                                  manifest1..manifest6 (the types file)
 #   backend-bc.sh mutant OUT NAME  OUT from sources with one fault, for make
 #                                  check-backend-mutation (after a build)
 #
@@ -15,15 +15,17 @@
 # tarball.  The Makefile exports BB_PG_SRC, BB_PG_VER (the installation's
 # version, empty in the server's own tree), BB_CATHDR (its catversion.h, empty
 # likewise: then only the files are checked), BB_CLANG, BB_LLVM, BB_BCFLAGS,
-# BB_CPPFLAGS and BB_PARTS.
+# BB_CPPFLAGS, BB_PARTS and BB_SRCS (the source files, below src/backend/).
 set -e
 . ./PG_PIN
-SRCS="utils/adt/int.c utils/adt/int8.c utils/adt/float.c"
+SRCS=$BB_SRCS
 mode=$1
 OUT=$2
 
 sha256() {
-	if command -v shasum > /dev/null 2>&1; then shasum -a 256; else sha256sum; fi | cut -d' ' -f1
+	if command -v shasum > /dev/null 2>&1; then shasum -a 256
+	elif command -v sha256sum > /dev/null 2>&1; then sha256sum
+	else echo "neither shasum nor sha256sum is installed" >&2; return 1; fi | cut -d' ' -f1
 }
 
 check() {
@@ -35,9 +37,11 @@ check() {
 	hc=`awk '/define CATALOG_VERSION_NO/ {print $3}' "$BB_PG_SRC/src/include/catalog/catversion.h"`
 	[ -z "$BB_CATHDR" ] || [ "$hc" = "`awk '/define CATALOG_VERSION_NO/ {print $3}' "$BB_CATHDR"`" ] ||
 		{ echo "PG_SRC has catversion $hc, the installation another"; return 1; }
+	command -v shasum > /dev/null 2>&1 || command -v sha256sum > /dev/null 2>&1 ||
+		{ echo "neither shasum nor sha256sum is installed"; return 1; }
 	sum=`cd "$BB_PG_SRC/src/backend" && cat $SRCS | sha256`
 	[ -n "$sum" ] && [ "$sum" = "$PG_BACKEND_SHA256" ] ||
-		{ echo "int.c, int8.c and float.c of PG_SRC are not those of PG_PIN (sha256 ${sum:-unknown})"; return 1; }
+		{ echo "`for f in $SRCS; do basename $f; done | tr '\n' ' '`of PG_SRC are not those of PG_PIN (sha256 ${sum:-unknown})"; return 1; }
 	ID="postgresql $have files of $PG_COMMIT sha256 $sum"
 }
 
@@ -47,6 +51,12 @@ compile() {	# compile SRC BC [extra flags]
 }
 
 part() { echo "$BB_PARTS/$1.bc"; }
+# the parts to link, in order: those of SRCS and the stamp; a file in over_<name>
+# (int, float, stamp ...) replaces its part
+parts() {
+	for f in $SRCS plllvm_stamp.c; do b=`basename $f .c`; b=${b#plllvm_}
+		eval "echo \${over_$b:-$BB_PARTS/$b.bc}"; done
+}
 
 case $mode in
 check)
@@ -57,7 +67,7 @@ build)
 	rm -rf "$BB_PARTS"; mkdir -p "$BB_PARTS"
 	for f in $SRCS; do compile "$BB_PG_SRC/src/backend/$f" "`part \`basename $f .c\``"; done
 	compile src/plllvm_backend_bc.c "`part stamp`" -Isrc "-DPLLLVM_BACKEND_SOURCE=\"$ID\""
-	"$BB_LLVM/bin/llvm-link" -o "$OUT" "`part int`" "`part int8`" "`part float`" "`part stamp`"
+	"$BB_LLVM/bin/llvm-link" -o "$OUT" `parts`
 	{ echo "$ID"; echo "sha256 `sha256 < "$OUT"`"; } > src/plllvm_backend.info
 	;;
 variant)
@@ -66,22 +76,29 @@ variant)
 	dis() { "$BB_LLVM/bin/llvm-dis" -o - "$in"; }
 	as() { "$BB_LLVM/bin/llvm-as" -o "$OUT"; }
 	set_const() { dis | sed "s/^@$1 = .*/@$1 = constant $2/" | as; }
-	manifest() { in=src/plllvm_types_backend.bc; set_const plllvm_types_backend_entries "$1"; }
+	dis_types() { "$BB_LLVM/bin/llvm-dis" -o - src/plllvm_types.bc; }
+	manifest() { in=src/plllvm_types.bc; set_const plllvm_types_backend_entries "$1"; }
 	case $3 in
 	stale)
 		compile src/plllvm_backend_bc.c "`part stale`" -Isrc -DPLLLVM_BACKEND_STALE '-DPLLLVM_BACKEND_SOURCE="stale"'
-		"$BB_LLVM/bin/llvm-link" -o "$OUT" "`part int`" "`part int8`" "`part float`" "`part stale`";;
+		over_stamp=`part stale`; "$BB_LLVM/bin/llvm-link" -o "$OUT" `parts`;;
 	corrupt)	head -c 4000 src/plllvm_backend.bc > "$OUT";;
 	craft1)		set_const plllvm_backend_source '[59 x i8] zeroinitializer';;
 	craft2)		set_const plllvm_backend_source '[4 x i8] c"abcd"';;
 	craft3)		set_const plllvm_backend_pg_version 'i128 18446744073709751616';;
 	craft4)		set_const plllvm_backend_layout '[22 x ptr] zeroinitializer';;
 	craft5)		dis | perl -pe 's/\@errcode\b/\@errcode_zz/g' | as;;	# a call the server cannot answer
+	craft6)		set_const plllvm_backend_llvm_major 'i32 21';;
+	craft7)		dis | perl -pe 's/^(\@plllvm_backend_layout = .*? \[i64 )(\d+)/$1.($2+1)/e' | as;;
+	craft8)		dis | sed 's/^target triple = .*/target triple = "x86_64-unknown-linux-gnu"/' | as;;
+	craft9)		dis | sed 's/^\(target datalayout = ".*\)-S128/\1-S64/' | as;;
+	craft10)	dis | perl -pe 's/^(define [^\n]*\@int4pl\([^\n]*\) local_unnamed_addr) (\#\d+)/$1 $2 noinline/' | as;;	# one entry cannot be inlined
 	manifest1)	manifest 'ptr null';;
 	manifest2)	manifest '{ i64, i64 } zeroinitializer';;
 	manifest3)	manifest 'i64 5';;
 	manifest4)	manifest '[1 x ptr] zeroinitializer';;
 	manifest5)	manifest '<1 x ptr> <ptr @int4pl>';;
+	manifest6)	dis_types | grep -v -e '^@plllvm_types_backend_entries = ' -e '^^' | as;;	# no list at all
 	*) echo "no variant $3" >&2; exit 1;;
 	esac
 	;;
@@ -110,7 +127,8 @@ mutant)
 	float) compile "$t/float.c" "$t/float.bc"; mf=$t/float.bc;;
 	stamp) compile "$t/plllvm_backend_bc.c" "$t/stamp.bc" -Isrc "-DPLLLVM_BACKEND_SOURCE=\"$ID\""; ms=$t/stamp.bc;;
 	esac
-	"$BB_LLVM/bin/llvm-link" -o "$OUT" "$mi" "`part int8`" "$mf" "$ms"
+	over_int=$mi over_float=$mf over_stamp=$ms
+	"$BB_LLVM/bin/llvm-link" -o "$OUT" `parts`
 	;;
 *) echo "usage: backend-bc.sh check|build OUT|variant OUT NAME|mutant OUT NAME" >&2; exit 1;;
 esac

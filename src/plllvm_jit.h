@@ -79,8 +79,8 @@ typedef struct plllvm_jit_module
 	int			helpers_linked; /* host helper definitions pulled in */
 	int			cfi_left;		/* calls of plllvm_cfi after optimisation */
 	int			be_calls_left;	/* calls of the server's operator functions
-								 * and local slots after optimisation, -1 with
-								 * the copies */
+								 * and local slots after optimisation, -1
+								 * until counted */
 	int			allocas_left;
 	double		parse_bc_ms;
 	double		parse_ms;
@@ -145,6 +145,7 @@ typedef struct plllvm_jit_session_info
 extern void plllvm_jit_session_ensure(void);
 extern bool plllvm_jit_session_ready(void);
 extern void plllvm_jit_get_session_info(plllvm_jit_session_info *info);
+extern char *plllvm_state_first_field(const char *state);
 extern bool plllvm_jit_compile(Oid owner_oid, Oid collation,
 							   const struct plllvm_path *path, int nargs,
 							   const char *ir, int opt_level,

@@ -1829,8 +1829,8 @@ def selftest():
         ["ERROR:  22003: integer out of range"],               # another depth
         ["WARNING:  01000: w 4", "WARNING:  01000: w 3", "ERROR:  22012: x"])), "err_replaced"
     # --pgoptions reaches the sessions
-    a = argparse.Namespace(pgoptions="-c plllvm.ops=backend")
-    assert pgoptions(a, 2).endswith(" -c plllvm.pj_opt_level=2 -c plllvm.ops=backend")
+    a = argparse.Namespace(pgoptions="-c plllvm.backend_bc_path=none")
+    assert pgoptions(a, 2).endswith(" -c plllvm.pj_opt_level=2 -c plllvm.backend_bc_path=none")
     assert pgoptions(argparse.Namespace(pgoptions=""), None, " -x") == \
         "-c session_preload_libraries=plllvm -x"
     print("pj_fuzz: selftest ok")
@@ -3362,7 +3362,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--opt-level", type=int, default=None)
     ap.add_argument("--pgoptions", default="",
-                    help="more PGOPTIONS of every session, e.g. -c plllvm.ops=backend")
+                    help="more PGOPTIONS of every session, e.g. -c plllvm.backend_bc_path=none")
     ap.add_argument("--out", default="results-fuzz")
     ap.add_argument("--floor", type=float, default=0.5)
     ap.add_argument("--mode", choices=["flat", "rec", "ref", "elem", "sql", "dml", "fors", "trig", "row"], default="flat")

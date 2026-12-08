@@ -12,7 +12,7 @@
  *
  * 1) The supported functions are a table keyed by the function's OID, so
  *    the check needs no catalog access and raises no error.  An operator
- *    calls its helper of plllvm_ops.h (docs/host-api.ll), so the semantics
+ *    calls its helper of plllvm_types.c (docs/host-api.ll), so the semantics
  *    are written once.  Only what cannot fail is plain IR: the integer
  *    comparisons and the casts to int8 and to float8.
  *

@@ -1,6 +1,7 @@
 --
--- plllvm.ops = backend: the operators call the server's own functions, inlined
--- from bitcode; the state, the fallback, the reserved names, the IR counters
+-- the operators call the server's own functions, inlined from bitcode: the
+-- state, the fallback, the refusals and their WARNING, the reserved names, the
+-- IR counters
 --
 -- Every state starts a session: the bitcode is read once, at the first use of
 -- LLVM, and Stage 1 and plpgsql_jit programs are cached.
@@ -14,11 +15,17 @@
 \set craft3 :abs_builddir '/src/plllvm_backend_craft3.bc'
 \set craft4 :abs_builddir '/src/plllvm_backend_craft4.bc'
 \set craft5 :abs_builddir '/src/plllvm_backend_craft5.bc'
+\set craft6 :abs_builddir '/src/plllvm_backend_craft6.bc'
+\set craft7 :abs_builddir '/src/plllvm_backend_craft7.bc'
+\set craft8 :abs_builddir '/src/plllvm_backend_craft8.bc'
+\set craft9 :abs_builddir '/src/plllvm_backend_craft9.bc'
+\set craft10 :abs_builddir '/src/plllvm_backend_craft10.bc'
 \set manifest1 :abs_builddir '/src/plllvm_backend_manifest1.bc'
 \set manifest2 :abs_builddir '/src/plllvm_backend_manifest2.bc'
 \set manifest3 :abs_builddir '/src/plllvm_backend_manifest3.bc'
 \set manifest4 :abs_builddir '/src/plllvm_backend_manifest4.bc'
 \set manifest5 :abs_builddir '/src/plllvm_backend_manifest5.bc'
+\set manifest6 :abs_builddir '/src/plllvm_backend_manifest6.bc'
 \pset null '(null)'
 
 -- the IR of a host API body that calls two operators; the argument is
@@ -45,20 +52,10 @@ RETURNS TABLE(calls int4, allocas int4, ops bool) LANGUAGE sql AS $$
     FROM plllvm_code_cache() WHERE kind = k
 $$;
 
--- the default keeps the copies
+-- the bitcode next to the library: all 38 operators
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = copies;
-SELECT backend_bc FROM plllvm_session_info();
-SELECT ok FROM plllvm_jit_test(:'ir', 2);
-SELECT * FROM be_counters('function');
-
--- the backend, its bitcode found next to the library: all 38 operators
-\c
-LOAD 'plllvm';
-SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SELECT backend_bc FROM plllvm_session_info();
 
 -- no operator call and no local slot is left, at every level; the overflow
@@ -120,20 +117,10 @@ SELECT ok, message FROM plllvm_jit_test('
 declare i64 @int4pl(i32)
 define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
 
--- the same bodies are fine with the copies
-\c
-LOAD 'plllvm';
-SET plllvm.regress_test_mode = on;
-SET plllvm.ops = copies;
-SELECT ok FROM plllvm_jit_test('
-define void @errfinish() { ret void }
-define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
-
 -- no bitcode: the operators call the server's functions, with the same results
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = 'none';
 SELECT backend_bc FROM plllvm_session_info();
 CREATE OR REPLACE FUNCTION be_host(x int4) RETURNS int8 LANGUAGE plllvm STRICT AS :'ir';
@@ -150,7 +137,6 @@ SELECT calls > 0 AS calls_left, ops FROM be_counters('function');
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'stale';
 SELECT backend_bc FROM plllvm_session_info();
 CREATE OR REPLACE FUNCTION be_host(x int4) RETURNS int8 LANGUAGE plllvm STRICT AS :'ir';
@@ -160,49 +146,41 @@ SELECT sqlstate_of('SELECT be_host(1500000000)', true);
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'corrupt';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = '/nonexistent/plllvm_backend.bc';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'dir';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft1';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft2';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft3';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft4';
 SELECT backend_bc FROM plllvm_session_info();
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
 SET plllvm.backend_bc_path = :'craft5';
 SELECT backend_bc FROM plllvm_session_info();
 SELECT ok FROM plllvm_jit_test(:'ir', 2);
@@ -212,12 +190,41 @@ SELECT ok FROM plllvm_jit_test('
 define i32 @errcode(i32 %a) { ret i32 %a }
 define i64 @f(ptr %fcinfo) { ret i64 0 }', 2);
 
--- a types file whose list of operator functions is a pointer, a struct, a
--- scalar, a vector or an array of something else is not used at all
+-- a file built by another LLVM, with another fmgr ABI, for another target or
+-- data layout is refused, and one whose entry cannot be inlined loads the
+-- others, with a WARNING
 \c
 LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = backend;
+SET plllvm.backend_bc_path = :'craft6';
+SELECT backend_bc FROM plllvm_session_info();
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft7';
+SELECT backend_bc FROM plllvm_session_info();
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft8';
+SELECT backend_bc FROM plllvm_session_info();
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft9';
+SELECT backend_bc FROM plllvm_session_info();
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
+SET plllvm.backend_bc_path = :'craft10';
+SELECT backend_bc FROM plllvm_session_info();
+SELECT ok FROM plllvm_jit_test(:'ir', 2);
+
+-- a types file whose list of operator functions is missing, a pointer, a
+-- struct, a scalar, a vector or an array of something else is not used at all
+\c
+LOAD 'plllvm';
+SET plllvm.regress_test_mode = on;
 SET plllvm.types_bc_path = :'manifest1';
 SELECT backend_bc FROM plllvm_session_info();  -- fail
 SET plllvm.types_bc_path = :'manifest2';
@@ -228,12 +235,13 @@ SET plllvm.types_bc_path = :'manifest4';
 SELECT backend_bc FROM plllvm_session_info();  -- fail
 SET plllvm.types_bc_path = :'manifest5';
 SELECT backend_bc FROM plllvm_session_info();  -- fail
+SET plllvm.types_bc_path = :'manifest6';
+SELECT backend_bc FROM plllvm_session_info();  -- fail
 RESET plllvm.types_bc_path;
 
--- only a superuser sets either
+-- only a superuser sets it
 CREATE ROLE regress_plllvm_backend;
 SET ROLE regress_plllvm_backend;
-SET plllvm.ops = backend;  -- fail
 SET plllvm.backend_bc_path = 'none';  -- fail
 RESET ROLE;
 DROP ROLE regress_plllvm_backend;

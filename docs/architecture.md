@@ -154,8 +154,7 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `plpgsql_param_eval_var()` does, through `econtext`, the paramLI's
   `paramFetchArg` (the estate) and `datums[paramid - 1]`, with offsets of
   this library's compile of `plpgsql.h`. Operators are the
-  helpers of `plllvm_types.bc` (`plllvm_ops.h`, or with
-  `plllvm.ops = backend` the server's own functions, below); the result is boxed as a
+  helpers of `plllvm_types.bc`, which call the server's own functions (below); the result is boxed as a
   Datum (an `int4` sign extended), 0 when NULL. `AND`, `OR`, `CASE` and
   `COALESCE` branch to a block that joins the results with phis, so an
   argument the interpreter skips is not evaluated; a `select` would
@@ -809,28 +808,48 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   recursion deep enough for `stack depth limit exceeded` in PL/pgSQL may
   return a value, and a deeper one still raises.
 
-## The server's operators (`plllvm.ops = backend`)
+## The server's operators
 
-* `plllvm_types_backend.bc` is `plllvm_types.c` built with
-  `-DPLLLVM_OPS_BACKEND`: each of the 38 operator helpers calls the server's
+* In `plllvm_types.bc` each operator helper (all those of `BACKEND_OPS`) calls the server's
   function (`int4pl`, `float8mul`, ...) through a local `fcinfo`, as
   `DirectFunctionCall2Coll()` does, and `plllvm_types_backend_entries[]` lists
-  those functions once. The emitter and the helper names do not change.
+  those functions once. It is the only implementation of the operators: there
+  are no copies of their bodies and no setting that chooses. A types file
+  without the list is an incompatible types file.
 * `plllvm_backend.bc` is `int.c`, `int8.c` and `float.c` of the server's
   source, compiled by the Makefile with the flags of the server's bitcode (and
   `-fno-math-errno` on every host, as Darwin's clang has it by default and
   Linux's has not: `sqrt` stays a call otherwise) and
   linked with `plllvm_backend_bc.c`, which holds the stamp (server version,
   LLVM major, the fmgr layout, the source) and two helpers for the error
-  blocks (below). The Makefile refuses a source that is not the installed
+  blocks (below). The build refuses a source that is not the installed
   version and catalog version, and the three files must be those `PG_PIN` pins by sha256.
+  `PLLLVM_BACKEND_SRCS` is the one list of those files for the Makefile and
+  `tools/backend-bc.sh`. It is built per host by `$(LLVM)/bin/clang` with
+  `PLLLVM_BCFLAGS`: PostgreSQL's bitcode flags plus `-fno-math-errno
+  -ffp-contract=off`, without `-fexcess-precision=standard`. The server is not
+  built by that compiler (the Linux one by gcc 11.4), so equal checksums in
+  EXP-021 are the evidence that the results are equal. A cassert server's
+  headers give other bitcode than a release one's.
+* When the bitcode cannot be built, `make` fails with the reason and the two
+  ways out, unless `PLLLVM_BACKEND_BC=none` was given; the choice is remembered
+  in `src/plllvm_backend.choice` until `make clean`, and the library is built
+  with `PLLLVM_BACKEND_EXPECTED` 1 or 0 from it, in `src/plllvm_backend_stamp.h`.
 * A session reads and checks the file once, when it first uses LLVM
-  (`backend_load()`, in `init_ms`), and curates it in memory: an entry becomes
+  (`backend_load()`, in `init_ms`). The installed `plllvm_backend.bc` and
+  `plllvm_types.bc` are hashed before LLVM parses them and must have the
+  sha256 the build recorded in `src/plllvm_backend_stamp.h` (LLVM's reader
+  crashes the process on some damaged files, such as one flipped bit in a
+  function block; a damaged types file is an ERROR (SQLSTATE XX001), a damaged backend file a
+  WARNING). A file named by `plllvm.types_bc_path` or `plllvm.backend_bc_path`
+  is not hashed: the settings are superuser-only and the tests need them. The installation replaces the files
+  by a rename, so no session sees one missing or half written. The file is
+  then curated in memory: an entry becomes
   `linkonce_odr` and `alwaysinline`; every other external function loses its
   body, so it stays a call of the server's own, unless it is called, directly
   or not, from an entry and is not `noinline` (the error reports of
   `float.c` and the helpers); an entry that is `noinline` or has other target
-  attributes is left a call and the file is still used (`N/38`); external globals become declarations; the calls of
+  attributes is left a call and the file is still used (`N/M`, M the entries listed); external globals become declarations; the calls of
   `errsave_start()` and `errsave_finish()` go to the helpers, which for a
   `NULL` context (always) are `ereport(ERROR)` as `utils/elog.h` says, so that the
   error blocks of `float8 + - * /` and the casts end in `pg_unreachable()`;
@@ -861,4 +880,23 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `emit_ms`. Benchmarks of backend mode report `init_ms` and `link_ms`.
 * No file, a stale, truncated or foreign one, or `none`: the same helpers call
   the server's functions, and the state, with the reason, is in
-  `plllvm_session_info().backend_bc` and one `LOG` line per backend.
+  `plllvm_session_info().backend_bc`, reported once per backend:
+
+  | state | level |
+  |---|---|
+  | `plllvm: N/N operators ...` | none |
+  | `plllvm: N/M operators ...`, N < M (an entry `noinline` or with other target attributes) | `WARNING` |
+  | `refused: ...` (stamp, parse, target, verifier, an explicit path that is missing) | `WARNING` |
+  | `refused: plllvm_backend.bc is missing from the installation` (the build made one) | `WARNING` |
+  | `none: plllvm.backend_bc_path is none` | `LOG` |
+  | `none: built with PLLLVM_BACKEND_BC=none` | `LOG` |
+
+  The cost is `init_ms` once per backend that uses LLVM and `link_ms` per
+  compile that calls an operator, and nothing is cached across backends.
+* A new operator touches six places: `BACKEND_OPS` and the `extern` block of
+  `plllvm_types.c`, the OID table of `plllvm_expr.c`, `docs/host-api.ll`, the
+  expected outputs (`plllvm: N/N`), and prose. One declaration per operator
+  would remove most of it; it is a named residual, not done.
+* Not guarded at run time: the source commit (every 20devel build has the same
+  version number; the guard is the build-time pin), and codegen drift at a full
+  N/N load. `check-pj-ir` checks the latter on the kernels.

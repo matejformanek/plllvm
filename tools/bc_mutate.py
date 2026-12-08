@@ -2,8 +2,7 @@
 """
 Does a bad bitcode file crash the server?  Not part of make verify.
 
-Each global that plllvm_types.bc, plllvm_types_backend.bc and
-plllvm_backend.bc define gets in turn an initializer of another type, or a
+Each global that plllvm_types.bc and plllvm_backend.bc define gets in turn an initializer of another type, or a
 function that points at it, and each file once an invalid function.  A
 session loads the file and compiles a body that calls two operators.  No
 case may end the session, and a constant the library reads, or an invalid
@@ -34,12 +33,10 @@ define i32 @plllvm_zz_invalid() {
   ret i32 %a
 }
 """
-FILES = [("plllvm_types.bc", "copies", "types_bc_path"),
-         ("plllvm_types_backend.bc", "backend", "types_bc_path"),
-         ("plllvm_backend.bc", "backend", "backend_bc_path")]
+FILES = [("plllvm_types.bc", "types_bc_path"),
+         ("plllvm_backend.bc", "backend_bc_path")]
 SESSION = """LOAD 'plllvm';
 SET plllvm.regress_test_mode = on;
-SET plllvm.ops = {ops};
 SET plllvm.{guc} = '{path}';
 SELECT 'state ' || backend_bc FROM plllvm_session_info();
 SELECT 'jit ' || ok FROM plllvm_jit_test($ir$
@@ -94,7 +91,7 @@ def main():
     count = collections.Counter()
     bad = []
     with tempfile.TemporaryDirectory() as tmp:
-        for file, ops, guc in FILES:
+        for file, guc in FILES:
             ir = subprocess.check_output(
                 [LLVM + "llvm-dis", "-o", "-", os.path.join(args.bc_dir, file)], text=True)
             for n, (name, kind, text) in enumerate(mutants(ir)):
@@ -105,7 +102,7 @@ def main():
                     count[file, "rejected by llvm-as"] += 1
                     continue
                 start = os.path.getsize(args.log)
-                r = sql("bc_mutate", SESSION.format(ops=ops, guc=guc, path=path))
+                r = sql("bc_mutate", SESSION.format(guc=guc, path=path))
                 with open(args.log, errors="replace") as log:
                     log.seek(start)
                     died = "terminated by" in log.read()

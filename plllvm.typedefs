@@ -494,6 +494,7 @@ nlink_t
 off_t
 oidvector
 pairingheap_node
+pg_cryptohash_ctx
 plllvm_expr_env
 plllvm_frame
 plllvm_function

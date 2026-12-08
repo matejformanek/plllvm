@@ -9,6 +9,7 @@ __pycache__/
 *.bc
 /src/plllvm_backend.d/
 /src/plllvm_backend.info
+/src/plllvm_backend.choice
 *.a
 objfiles.txt
 .deps/
@@ -31,3 +32,4 @@ regression.out
 /results-plpgsql-pj/
 /results-verify.log
 /results-fuzz/
+/src/plllvm_backend_stamp.h

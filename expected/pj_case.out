@@ -744,16 +744,17 @@ SELECT pk_pixel('percent', ARRAY[3, 1], 2.0);
       100
 (1 row)
 
-SELECT pk_pixel('radians', ARRAY[5, 1], 2.0);
-      pk_pixel      
---------------------
- 1.1071487177940906
+-- rounded: glibc and libm differ in the last digits of atan() and degrees()
+SELECT round(pk_pixel('radians', ARRAY[5, 1], 2.0)::numeric, 10);
+    round     
+--------------
+ 1.1071487178
 (1 row)
 
-SELECT pk_pixel('degrees', ARRAY[5, 1], 2.0);
-     pk_pixel      
--------------------
- 63.43494882292202
+SELECT round(pk_pixel('degrees', ARRAY[5, 1], 2.0)::numeric, 10);
+     round     
+---------------
+ 63.4349488229
 (1 row)
 
 SELECT pj_expect('pk_pixel(text,integer[],double precision)', 'compiled') \gset

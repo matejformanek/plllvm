@@ -48,6 +48,8 @@
 #include <errno.h>
 #include <sys/stat.h>
 
+#include "common/cryptohash.h"
+#include "common/sha2.h"
 #include "jit/jit.h"
 #include "nodes/pg_list.h"
 #include "portability/instr_time.h"
@@ -57,6 +59,13 @@
 
 #include "plllvm.h"
 #include "plllvm_jit.h"
+
+/*
+ * PLLLVM_BACKEND_EXPECTED: 1 when the build made plllvm_backend.bc, 0 for
+ * PLLLVM_BACKEND_BC=none; PLLLVM_BACKEND_SHA256 and PLLLVM_TYPES_SHA256: the
+ * sha256 of the two files the build made.  Written by the Makefile.
+ */
+#include "plllvm_backend_stamp.h"
 
 #include <llvm-c/Analysis.h>
 #include <llvm-c/BitReader.h>
@@ -96,13 +105,14 @@ static struct
 	LLVMOrcLLJITRef jit;
 	double		init_ms;
 
-	/* the operators of plllvm.ops = backend (see backend_load()) */
+	/* the operators: the server's own functions (see backend_load()) */
 	char	  **entries;		/* the server functions the helpers call */
-	int			nentries;		/* 0: the operators are the copies */
+	int			nentries;
 	char	   *attr_cpu;		/* target attributes of plllvm_attr_template */
 	char	   *attr_features;
 	LLVMMemoryBufferRef backend_bc; /* curated bitcode, or NULL */
 	char	   *backend_state;	/* plllvm_session_info().backend_bc */
+	bool		backend_warn;	/* the state is reported at WARNING */
 	List	   *reserved;		/* names of the curated module */
 }			session;
 
@@ -151,8 +161,10 @@ static bool compile(plllvm_jit_kind kind, Oid owner_oid, Oid collation,
 					const plllvm_path *path, int nargs, const char *ir,
 					int opt_level, plllvm_jit_result *result);
 static void bc_locate(char *path, const char *setting, const char *file);
-static int	bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
-					LLVMContextRef *ctx, LLVMModuleRef *mod, char **error);
+static int	bc_read(const char *path, const char *name, const char *sha256,
+					LLVMMemoryBufferRef *copy, LLVMContextRef *ctx,
+					LLVMModuleRef *mod, char **error);
+static bool sha256_matches(const char *data, size_t len, const char *hex);
 static char *stamp_layout_check(LLVMModuleRef mod, const char *major_name,
 								const char *layout_name, unsigned llvm_major);
 static char *backend_manifest(LLVMModuleRef mod);
@@ -266,6 +278,8 @@ plllvm_jit_session_ensure(void)
 	int			read_result;
 	char	   *read_error;
 	char	   *open_error = NULL;
+	bool		types_mismatch = false;
+	char	   *shown;
 	bool		parse_failed = false;
 	char	   *parse_error = NULL;
 	char	   *incompatible = NULL;
@@ -279,9 +293,7 @@ plllvm_jit_session_ensure(void)
 											   "plllvm - jit context",
 											   ALLOCSET_DEFAULT_SIZES);
 
-	bc_locate(path, plllvm_types_bc_path,
-			  plllvm_ops == PLLLVM_OPS_BACKEND ?
-			  "plllvm/plllvm_types_backend.bc" : "plllvm/plllvm_types.bc");
+	bc_locate(path, plllvm_types_bc_path, "plllvm/plllvm_types.bc");
 
 	/* LLVM would read a FIFO or a device forever, and uninterruptibly */
 	if (stat(path, &st) == 0 && !S_ISREG(st.st_mode))
@@ -302,10 +314,14 @@ plllvm_jit_session_ensure(void)
 
 	LLVMGetVersion(&major, &minor, &patch);
 
-	read_result = bc_read(path, "plllvm_types.bc", &session.types_bc, &context,
-						  &mod, &read_error);
+	read_result = bc_read(path, "plllvm_types.bc",
+						  plllvm_types_bc_path != NULL && plllvm_types_bc_path[0] != '\0' ?
+						  NULL : PLLLVM_TYPES_SHA256,
+						  &session.types_bc, &context, &mod, &read_error);
 	if (read_result == 1)
 		open_error = read_error;
+	else if (read_result == 3)
+		types_mismatch = true;
 	else
 	{
 		parse_failed = read_result == 2;
@@ -334,22 +350,26 @@ plllvm_jit_session_ensure(void)
 
 		if (parse_failed || incompatible != NULL || jit_error != NULL)
 			LLVMDisposeMemoryBuffer(session.types_bc);
-		else if (session.nentries > 0)
+		else
 			backend_load(major);
-		else if (plllvm_ops == PLLLVM_OPS_BACKEND)
-			session.backend_state = MemoryContextStrdup(plllvm_jit_cxt,
-														"refused: the types file has no operator manifest");
 	}
 
 	plllvm_leave_fatal_on_oom();
 
-	if (open_error != NULL || parse_failed || incompatible != NULL ||
-		jit_error != NULL)
+	if (open_error != NULL || types_mismatch || parse_failed ||
+		incompatible != NULL || jit_error != NULL)
 	{
 		MemoryContextReset(plllvm_jit_cxt);
 		memset(&session, 0, sizeof(session));
 
-		if (open_error != NULL)
+		if (types_mismatch)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("plllvm types file \"%s\" does not match this build of plllvm",
+							plllvm_display_path(path)),
+					 errdetail("Its sha256 differs from the one recorded when plllvm was built."),
+					 errhint("Reinstall plllvm with make install, or set plllvm.types_bc_path.")));
+		else if (open_error != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_FILE),
 					 errmsg("could not open plllvm types file \"%s\": %s",
@@ -379,14 +399,25 @@ plllvm_jit_session_ensure(void)
 	oldcxt = MemoryContextSwitchTo(plllvm_jit_cxt);
 	session.llvm_version = psprintf("%u.%u.%u", major, minor, patch);
 	session.types_bc_path = pstrdup(path);
-	if (session.backend_state == NULL)
-		session.backend_state = pstrdup("off: the operators are the copies");
 	MemoryContextSwitchTo(oldcxt);
 
-	if (plllvm_ops == PLLLVM_OPS_BACKEND && session.backend_bc == NULL)
+	/*
+	 * Said once per backend: a WARNING when the operators are not all inlined
+	 * although they should be, a LOG when none was asked for.
+	 */
+	shown = plllvm_regress_test_mode ?
+		plllvm_state_first_field(session.backend_state) : session.backend_state;
+	if (session.backend_warn && session.backend_bc != NULL)
+		ereport(WARNING,
+				(errmsg("plllvm: not every operator is inlined, %s", shown)));
+	else if (session.backend_warn)
+		ereport(WARNING,
+				(errmsg("plllvm: the operators call the server's own functions, %s",
+						shown)));
+	else if (session.backend_bc == NULL)
 		ereport(LOG,
 				(errmsg("plllvm: the operators call the server's own functions, %s",
-						session.backend_state)));
+						shown)));
 
 	INSTR_TIME_SET_CURRENT(duration);
 	INSTR_TIME_SUBTRACT(duration, starttime);
@@ -713,10 +744,38 @@ bc_locate(char *path, const char *setting, const char *file)
  * reason the file could not be read, or 2 with *error why it does not parse
  * or verify.  *copy is kept by the caller, *ctx and *mod (of a 0) are
  * disposed by it.
+ *
+ * With sha256 (hex) the bytes of the copy must have that checksum before LLVM
+ * sees them: its reader crashes the process on some damaged files (a flipped
+ * bit in a function block), so a file that is read by default, from the
+ * installation, is checked against what the build made.  Returns 3, with
+ * nothing to dispose, when it differs.
  */
+static bool
+sha256_matches(const char *data, size_t len, const char *hex)
+{
+	pg_cryptohash_ctx *c = pg_cryptohash_create(PG_SHA256);
+	uint8		sum[PG_SHA256_DIGEST_LENGTH];
+	char		got[2 * PG_SHA256_DIGEST_LENGTH + 1];
+	bool		ok;
+
+	if (c == NULL)
+		elog(ERROR, "out of memory");
+	ok = pg_cryptohash_init(c) == 0 &&
+		pg_cryptohash_update(c, (const uint8 *) data, len) == 0 &&
+		pg_cryptohash_final(c, sum, sizeof(sum)) == 0;
+	pg_cryptohash_free(c);
+	if (!ok)
+		return false;
+	for (int i = 0; i < PG_SHA256_DIGEST_LENGTH; i++)
+		snprintf(got + 2 * i, 3, "%02x", sum[i]);
+	return strcmp(got, hex) == 0;
+}
+
 static int
-bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
-		LLVMContextRef *ctx, LLVMModuleRef *mod, char **error)
+bc_read(const char *path, const char *name, const char *sha256,
+		LLVMMemoryBufferRef *copy, LLVMContextRef *ctx, LLVMModuleRef *mod,
+		char **error)
 {
 	LLVMMemoryBufferRef buf;
 	char	   *msg;
@@ -732,6 +791,13 @@ bc_read(const char *path, const char *name, LLVMMemoryBufferRef *copy,
 													  LLVMGetBufferSize(buf),
 													  name);
 	LLVMDisposeMemoryBuffer(buf);
+
+	if (sha256 != NULL &&
+		!sha256_matches(LLVMGetBufferStart(*copy), LLVMGetBufferSize(*copy), sha256))
+	{
+		LLVMDisposeMemoryBuffer(*copy);
+		return 3;
+	}
 
 	diag_error_clear();
 	*ctx = LLVMContextCreate();
@@ -1257,9 +1323,24 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
 }
 
 /*
- * The server's own operator functions (plllvm.ops = backend).
+ * The state of the operators up to its first comma: what stays the same
+ * between runs, for the regression tests (LLVM's own messages vary).
+ */
+char *
+plllvm_state_first_field(const char *state)
+{
+	char	   *copy = pstrdup(state);
+	char	   *comma = strchr(copy, ',');
+
+	if (comma != NULL)
+		*comma = '\0';
+	return copy;
+}
+
+/*
+ * The server's own operator functions.
  *
- * plllvm_types_backend.bc has the helpers call int4pl() and the like, and
+ * plllvm_types.bc has the helpers call int4pl() and the like, and
  * lists those functions in plllvm_types_backend_entries[].  Once per session,
  * backend_load() reads plllvm_backend.bc, the bitcode of the server's int.c,
  * int8.c and float.c, checks its stamp and curates it in memory into what a
@@ -1269,7 +1350,10 @@ helpers_load(LLVMContextRef ctx, LLVMModuleRef *hmod, LLVMAttributeRef *attrs,
  * module, the entries stay declarations and call the server's own functions.
  *
  * The state, with the reason when no module is linked, is kept for
- * plllvm_session_info(); it is never an ERROR.
+ * plllvm_session_info(); it is never an ERROR.  A refused or partly loaded
+ * module, and a missing one that the build expected, are reported once per
+ * backend at WARNING (PLLLVM_BACKEND_EXPECTED is the Makefile's remembered
+ * choice, PLLLVM_BACKEND_BC=none gives 0).
  */
 
 /* the constants of the stamp, read by backend_load() */
@@ -1291,8 +1375,8 @@ entry_name(const char *name)
 
 /*
  * Read the entries and the target attributes of plllvm_attr_template from
- * the types module.  A file of the copies has no entries.  Returns NULL, or an
- * errdetail when the manifest is there and is not a list of functions.
+ * the types module.  Returns NULL, or an errdetail when the manifest is not
+ * there or is not a list of functions.
  */
 #define BACKEND_MAX_ENTRIES 1024
 #define BAD_MANIFEST "The file's list of operator functions is not a list of functions."
@@ -1308,7 +1392,7 @@ backend_manifest(LLVMModuleRef mod)
 	int			n;
 
 	if (global == NULL)
-		return NULL;
+		return pstrdup("The file has no list of operator functions.");
 	list = bc_array(mod, "plllvm_types_backend_entries", 1, BACKEND_MAX_ENTRIES);
 	if (list == NULL)
 		return pstrdup(BAD_MANIFEST);
@@ -1591,25 +1675,33 @@ backend_load(unsigned llvm_major)
 	int			n = -1;
 	int			read_result;
 
-	if (plllvm_ops != PLLLVM_OPS_BACKEND)
-		state = pstrdup("none: plllvm.ops is not backend");
-	else if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
+	if (explicit && strcmp(plllvm_backend_bc_path, "none") == 0)
 		state = pstrdup("none: plllvm.backend_bc_path is none");
+	else if (!explicit && !PLLLVM_BACKEND_EXPECTED)
+		state = pstrdup("none: built with PLLLVM_BACKEND_BC=none");
 	else
 		bc_locate(path, plllvm_backend_bc_path, "plllvm/plllvm_backend.bc");
 
 	if (state == NULL && stat(path, &st) != 0)
-		state = explicit ? psprintf("refused: could not read the file, %s", strerror(errno)) :
-			pstrdup("none: no plllvm_backend.bc is installed");
+	{
+		if (explicit)
+			state = psprintf("refused: could not read the file, %s", strerror(errno));
+		else
+			state = pstrdup("refused: plllvm_backend.bc is missing from the installation");
+	}
 	/* LLVM would read a FIFO or a device forever */
 	else if (state == NULL && !S_ISREG(st.st_mode))
 		state = pstrdup("refused: the file is not a regular file");
 
 	if (state == NULL)
 	{
-		read_result = bc_read(path, "plllvm_backend.bc", &copy, &ctx, &mod, &why);
+		read_result = bc_read(path, "plllvm_backend.bc",
+							  explicit ? NULL : PLLLVM_BACKEND_SHA256,
+							  &copy, &ctx, &mod, &why);
 		if (read_result == 1)
 			state = psprintf("refused: could not read the file, %s", why);
+		else if (read_result == 3)
+			state = pstrdup("refused: the installed file is not the one the build made (sha256 differs)");
 		else if (read_result == 2)
 			state = psprintf("refused: could not parse the file, %s", why ? why : "unknown error");
 		else
@@ -1663,7 +1755,7 @@ backend_load(unsigned llvm_major)
 				state = psprintf("refused: %s", why);
 			LLVMDisposeModule(mod);
 		}
-		if (read_result != 1)
+		if (read_result == 0 || read_result == 2)
 		{
 			LLVMDisposeMemoryBuffer(copy);
 			diag_error_clear();
@@ -1672,6 +1764,8 @@ backend_load(unsigned llvm_major)
 	}
 
 	session.backend_state = MemoryContextStrdup(plllvm_jit_cxt, state);
+	session.backend_warn = strncmp(state, "none:", 5) != 0 &&
+		(session.backend_bc == NULL || n < session.nentries);
 }
 
 /*
@@ -1717,7 +1811,7 @@ backend_link(LLVMContextRef ctx, LLVMModuleRef umod, bool *linked,
 /*
  * What is left of the entries after optimization: their calls (not their
  * uses: the helper's error message names the function), and local slots.
- * -1 for both when the session's operators are the copies.
+ * -1 for both until counted.
  */
 static void
 backend_left(LLVMModuleRef umod, plllvm_jit_result *result)
@@ -1726,9 +1820,6 @@ backend_left(LLVMModuleRef umod, plllvm_jit_result *result)
 	int			allocas = 0;
 
 	result->be_calls_left = result->allocas_left = -1;
-	if (session.nentries == 0)
-		return;
-
 	for (int i = 0; i < session.nentries; i++)
 	{
 		LLVMValueRef fn = LLVMGetNamedFunction(umod, session.entries[i]);
@@ -2216,7 +2307,7 @@ global_check(LLVMValueRef gv, LLVMModuleRef hmod, int nargs, List **irrefs,
 			build_error(result, ERRCODE_INVALID_FUNCTION_DEFINITION,
 						psprintf("the IR must not define \"%s\"", name),
 						pstrdup(backend_reserved(name) ?
-								"Names starting with \"plllvm_\", the names of the host API and those of the server's bitcode (plllvm.ops = backend) are reserved." :
+								"Names starting with \"plllvm_\", the names of the host API and those of the server's bitcode are reserved." :
 								"Names starting with \"plllvm_\" and the names of the host API are reserved."));
 			return false;
 		}

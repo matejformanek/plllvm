@@ -333,8 +333,9 @@ SELECT pk_pixel('radians', ARRAY[3, 1], 2.0);
 SELECT pk_pixel('degrees', ARRAY[3, 1], 2.0);
 SELECT pk_pixel('nonsense', ARRAY[3, 1], 2.0);  -- fail
 SELECT pk_pixel('percent', ARRAY[3, 1], 2.0);
-SELECT pk_pixel('radians', ARRAY[5, 1], 2.0);
-SELECT pk_pixel('degrees', ARRAY[5, 1], 2.0);
+-- rounded: glibc and libm differ in the last digits of atan() and degrees()
+SELECT round(pk_pixel('radians', ARRAY[5, 1], 2.0)::numeric, 10);
+SELECT round(pk_pixel('degrees', ARRAY[5, 1], 2.0)::numeric, 10);
 SELECT pj_expect('pk_pixel(text,integer[],double precision)', 'compiled') \gset
 
 -- an arm with a message, and an arm that was not planned: the call waits, and
