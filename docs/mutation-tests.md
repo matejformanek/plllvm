@@ -60,6 +60,7 @@ with assertions.
 | the assign hook takes on `off` too | `expr_plugin`, the state after `SET plllvm.expr_jit = off` |
 | `_PG_init` ignores a value of `plllvm.expr_jit` set before the library | `expr_stats` with `EXPR_JIT` (`installed_ok`, `state_ok`) |
 | no take in `load_plpgsql()` | `pj_stats` (`compiled_ok`; nothing compiles with the slot empty) |
+| `plllvm_plpgsql_foreign_plugin()` asked before `load_plpgsql()` in the handler | `Assert(taken)` in `plllvm_plpgsql_foreign_plugin()`: every `plpgsql_jit` test crashes |
 | `_PG_init` writes the slot but not `taken` | `Assert(taken)` in `plugin_func_setup()`: every test that runs a PL/pgSQL function crashes |
 
 With `plllvm.expr_jit` off, the "off" configuration of `installcheck-plpgsql`
@@ -67,3 +68,9 @@ no longer runs PL/pgSQL's tests with the slot taken; a taken slot with
 `expr_jit` off, the state of a backend that has used either feature, is run by
 `installcheck-plpgsql-pj` and the `plpgsql_jit` variants of `installcheck-pj`.
 The transaction and subtransaction callbacks are registered at load as before.
+
+Not built, as next asks: transaction and subtransaction callbacks registered
+at the first take instead of the load (`plllvm.c`, `_PG_init`); a cheaper take
+for backends with `plllvm.plpgsql_jit` off, which take at the first call of
+the handler; giving the slot back, which is not recommended (a plugin loaded
+later may hold our struct as its previous one).

@@ -137,7 +137,7 @@ static const ExecEvalSubroutine trampolines[MAX_PARAMFUNCS] = {
 };
 
 /*
- * Take the slot
+ * Forwarders to the previous occupant of the slot
  *
  * The forwarders are set only for callbacks the previous plugin has, as
  * PL/pgSQL skips a NULL callback.  A plugin that sets its callbacks after
@@ -172,10 +172,7 @@ plllvm_plpgsql_init(void)
 
 /*
  * Assign hook of plllvm.expr_jit.  It runs for a boot value or a placeholder
- * before plugin_ptr is set, and it may not fail or allocate: take() only
- * writes pointers.  The GUC rule of docs/style.md, no hooks, has an exception
- * here as for plllvm.types_bc_path, and PL/pgSQL's own GUCs have assign hooks
- * (pl_handler.c, plpgsql.extra_warnings).
+ * before plugin_ptr is set; _PG_init takes the slot then.
  */
 void
 plllvm_expr_jit_assign(bool newval, void *extra)
@@ -234,11 +231,14 @@ plllvm_plpgsql_state(void)
 /*
  * Is another plugin in the PL/pgSQL slot, or was one there before us?  Its
  * func_beg and stmt_beg do not run for compiled calls, so plpgsql_jit steps
- * aside: a debugger would never stop.
+ * aside: a debugger would never stop.  An empty slot reads as foreign, so the
+ * caller takes the slot first: load_plpgsql() runs before this in the
+ * handler.
  */
 bool
 plllvm_plpgsql_foreign_plugin(void)
 {
+	Assert(taken);
 	return plllvm_debug_inject == PLLLVM_INJECT_FOREIGN_PLUGIN ||
 		*plugin_ptr != &plugin || prev_plugin != NULL;
 }

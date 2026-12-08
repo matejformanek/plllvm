@@ -221,8 +221,8 @@ interpreted. Each takes some tens of KiB.
 
 Loading the library does not touch PL/pgSQL's plugin slot (`PLpgSQL_plugin`),
 the one that debuggers and profilers use, because an occupied slot costs
-every PL/pgSQL call about 60 arm64 instructions (60 to 65 on a small
-function, measured). plllvm takes it the first time
+every PL/pgSQL call 59.7 to 65.0 arm64 instructions on a small function,
+plus about 4 per executed statement (EXP-018, quiet window). plllvm takes it the first time
 `plllvm.expr_jit` is set on, or at the first call of a `LANGUAGE plpgsql_jit`
 function, and keeps it for the session. `plllvm.expr_jit` has to be on
 before the PL/pgSQL function starts; the library may be loaded by `LOAD`,
@@ -239,10 +239,15 @@ before the PL/pgSQL function starts; the library may be loaded by `LOAD`,
   at the start. plpgsql_check chains and works in either order.
 * `state` is `unused` until the slot is taken, then `off`, `active`, or one
   of the states below.
-* Until the take, a PL/pgSQL call pays nothing for plllvm, except that the
-  transaction and subtransaction callbacks stay registered: a function with
-  an `EXCEPTION` block, or a call that is a transaction of its own, still pays
-  for them.
+* The take is never undone. A postmaster that took the slot
+  (`shared_preload_libraries` with `plllvm.expr_jit = on`, or a reload that
+  sets it) hands a taken slot to every backend it forks until it restarts,
+  and a `SET LOCAL plllvm.expr_jit = on` that is rolled back still leaves the
+  slot taken for the session.
+* Until the take, a PL/pgSQL call pays nothing for the slot. The transaction
+  and subtransaction callbacks stay registered from the load: a function
+  with an `EXCEPTION` block, or a call that is a transaction of its own,
+  still pays for them.
 * `state` is `declined:paramfunc` when PL/pgSQL's parameter functions are
   not what plllvm expects; expression JIT is then off for the session.
 * An expression evaluated once per transaction is never taken. Parallel
