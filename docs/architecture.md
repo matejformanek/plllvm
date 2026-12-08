@@ -810,7 +810,7 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
 
 ## The server's operators
 
-* In `plllvm_types.bc` each of the 38 operator helpers calls the server's
+* In `plllvm_types.bc` each operator helper (all those of `BACKEND_OPS`) calls the server's
   function (`int4pl`, `float8mul`, ...) through a local `fcinfo`, as
   `DirectFunctionCall2Coll()` does, and `plllvm_types_backend_entries[]` lists
   those functions once. It is the only implementation of the operators: there
@@ -836,12 +836,18 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   in `src/plllvm_backend.choice` until `make clean`, and the library is built
   with `-DPLLLVM_BACKEND_EXPECTED=1` or `0` from it.
 * A session reads and checks the file once, when it first uses LLVM
-  (`backend_load()`, in `init_ms`), and curates it in memory: an entry becomes
+  (`backend_load()`, in `init_ms`). The installed file is hashed before LLVM
+  parses it and must have the sha256 the build recorded in
+  `src/plllvm_backend_stamp.h` (LLVM's reader crashes the process on some
+  damaged files, such as one flipped bit in a function block; an explicit
+  `plllvm.backend_bc_path` is not hashed). The installation replaces the files
+  by a rename, so no session sees one missing or half written. The file is
+  then curated in memory: an entry becomes
   `linkonce_odr` and `alwaysinline`; every other external function loses its
   body, so it stays a call of the server's own, unless it is called, directly
   or not, from an entry and is not `noinline` (the error reports of
   `float.c` and the helpers); an entry that is `noinline` or has other target
-  attributes is left a call and the file is still used (`N/38`); external globals become declarations; the calls of
+  attributes is left a call and the file is still used (`N/M`, M the entries listed); external globals become declarations; the calls of
   `errsave_start()` and `errsave_finish()` go to the helpers, which for a
   `NULL` context (always) are `ereport(ERROR)` as `utils/elog.h` says, so that the
   error blocks of `float8 + - * /` and the casts end in `pg_unreachable()`;
@@ -885,6 +891,10 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
 
   The cost is `init_ms` once per backend that uses LLVM and `link_ms` per
   compile that calls an operator, and nothing is cached across backends.
+* A new operator touches six places: `BACKEND_OPS` and the `extern` block of
+  `plllvm_types.c`, the OID table of `plllvm_expr.c`, `docs/host-api.ll`, the
+  expected outputs (`plllvm: N/N`), and prose. One declaration per operator
+  would remove most of it; it is a named residual, not done.
 * Not guarded at run time: the source commit (every 20devel build has the same
   version number; the guard is the build-time pin), and codegen drift at a full
   N/N load. `check-pj-ir` checks the latter on the kernels.
