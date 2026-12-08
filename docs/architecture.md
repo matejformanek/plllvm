@@ -184,10 +184,10 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   multiply and a fold of its high bits into the low ones), which lets the
   handler send the call to `plpgsql_call_handler()` without our own
   `plpgsql_compile()` and its `pg_proc` lookup. Where the optimiser makes the
-  call a tail call it is a branch (checked in the -O2 objdump). Clang's arm64
-  -O2 build with frame pointers runs 66 instructions of the handler on a
-  routed call whose `fn_extra` names the struct, and 74 on a fresh site (no
-  call context, the route found by the first probe). A route is
+  call a tail call it is a branch (checked in the -O2 objdump). In clang's
+  arm64 -O2 build with frame pointers a routed call runs 66 instructions of
+  the handler where `fn_extra` names the struct, and 74 at a fresh site (a
+  diagnostic count, not a result). A route is
   stamped with a counter that every `PROCOID` invalidation bumps, and is
   ignored when the stamp differs. One made after an invalidation, before
   PL/pgSQL has read `pg_proc` again, may name a struct that PL/pgSQL rebuilds
@@ -209,7 +209,10 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   plugin. Off sends the call to PL/pgSQL before any entry is looked at. A
   foreign plugin does so only for a call that takes no route: a routed one
   goes to `plpgsql_call_handler()` either way, where the plugin's callbacks
-  run, and counts as `routed`, not `plugin_fallbacks`. In both cases, if a
+  run, and counts as `routed`, not `plugin_fallbacks`. It does so only while
+  its route is current: an entry built (a new function, CREATE OR REPLACE)
+  makes every older route stale, and under a plugin no new one is made, so
+  those calls count as `plugin_fallbacks`. In both cases, if a
   compiled frame runs in the backend, the entry is identified, and the
   expressions its frames are running are marked busy, as for any call from
   inside them.

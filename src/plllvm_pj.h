@@ -36,8 +36,9 @@ struct PLpgSQL_execstate;
 struct PLpgSQL_plugin;
 
 /*
- * Per backend; plllvm_pj_stats().  Read through plllvm_pj_read_counters():
- * the fields here do not include the routed calls.
+ * Per backend; plllvm_pj_stats().  calls, interpreted_calls and declines
+ * leave out the routed calls (routed itself includes them): read them through
+ * plllvm_pj_read_counters().
  */
 typedef struct plllvm_pj_counters
 {

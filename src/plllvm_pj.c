@@ -184,8 +184,10 @@ typedef struct PjRoute
 } PjRoute;
 
 /*
- * One multiply, as the lookup is on the path of every call.  simplehash takes
- * the low bits, so the high ones are folded into them.
+ * One multiply (by 2^32 over the golden ratio, Fibonacci hashing), as the
+ * lookup is on the path of every call.  simplehash takes the low bits, so the
+ * high ones are folded into them.  Collation and trigger are XORed, so (c, t)
+ * and (c ^ t, 0) collide: that costs a probe, never a wrong route.
  */
 static inline uint32
 route_hash_key(PjRouteKey key)

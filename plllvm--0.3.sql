@@ -112,7 +112,9 @@ REVOKE ALL ON FUNCTION plllvm_jit_test(text, int4, bool) FROM PUBLIC;
 -- of a compiled call; sql_stale the walks that found a statement no longer
 -- what it was admitted as, after which the function translates again.
 -- routed counts the declined calls that went to PL/pgSQL without a compile of
--- ours, and is among the declines
+-- ours, and is among the declines.  Another plugin in the PL/pgSQL slot does
+-- not stop a route: a function already routed counts as routed, not as
+-- plugin_fallbacks, so the split depends on the history of the calls.
 CREATE FUNCTION plllvm_pj_stats(OUT calls int8, OUT compiled_calls int8,
                                 OUT deopts int8, OUT interpreted_calls int8,
                                 OUT declines int8, OUT guard_misses int8,
