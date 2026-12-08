@@ -50,8 +50,10 @@ with the one in `PG_PIN`, in a git tree or a tarball. Where it cannot be built,
 `make` stops with the reason. The build remembers `PG_SRC` with its choice in
 `src/plllvm_backend.choice`, so `make install` after `make PG_SRC=...` needs
 no `PG_SRC` again, and a failed check never removes a file already built.
-A session checks the installed file against the sha256 the build made before
-LLVM reads it, as LLVM's reader crashes on some damaged files.
+A session checks the installed `plllvm_backend.bc` and `plllvm_types.bc` against
+the sha256 the build made before LLVM reads them, as LLVM's reader crashes on
+some damaged files; a file named by `plllvm.backend_bc_path` or
+`plllvm.types_bc_path` is not checked.
 
 * Without the source, `make PLLLVM_BACKEND_BC=none` and `make install` build
   without the bitcode: the operators then call the server's functions as
@@ -489,7 +491,7 @@ make stage cluster-start installcheck doctor cluster-stop
 | `installcheck-discard` | call-site and cache tests under `debug_discard_caches=1` |
 | `installcheck-opt` | the kernel tests at `plllvm.opt_level` 0 and 3 |
 | `installcheck-ops` | the operator tests (`plllvm_ops`, `expr_ops`, `pj_ops`) at each opt level 0, 2 and 3, with the bitcode and with `plllvm.backend_bc_path = none`; each run ends with `plllvm_ops_state`, which fails if the session did not run the operators it was asked for |
-| `check-backend-install PLLLVM_PORT=<port>` | the staged `plllvm_backend.bc` removed (one `WARNING`, or one `LOG` line in a `PLLLVM_BACKEND_BC=none` build) and with the bit that crashed LLVM's reader flipped (one `WARNING`, a correct compile, no crash); throwaway cluster only; in `verify` |
+| `check-backend-install PLLLVM_PORT=<port>` | the staged `plllvm_backend.bc` removed (one `WARNING`, or one `LOG` line in a `PLLLVM_BACKEND_BC=none` build) and with a bit of it flipped (one `WARNING`, a correct compile, no crash), and `plllvm_types.bc` with a bit flipped (an `ERROR`, no crash); throwaway cluster only; in `verify` |
 | `check-backend-mutation PLLLVM_PORT=<port>` | the bitcode of an `int.c` whose `int4mul` does not check for overflow must fail `plllvm_ops`, `expr_ops` and `pj_ops`, the real one must pass them; throwaway cluster only |
 | `installcheck-hazard PLLLVM_PORT=<port>` | tests that crash the server if their fix regresses, among them `pj_hazard` (plans, a function and the options of translation changed under a recursion of compiled calls); throwaway cluster only |
 | `installcheck-plpgsql PLLLVM_PORT=<port>` | PostgreSQL's PL/pgSQL tests without plllvm, then with it loaded and `plllvm.expr_jit` off, on, and on with `plllvm.expr_eager`; every output must match the first. `PG_SRC` and `PG_BUILD` are the server's source and build tree (the workspace's `code/` and `code/build-jit`) |

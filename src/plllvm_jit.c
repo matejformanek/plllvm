@@ -62,8 +62,8 @@
 
 /*
  * PLLLVM_BACKEND_EXPECTED: 1 when the build made plllvm_backend.bc, 0 for
- * PLLLVM_BACKEND_BC=none; PLLLVM_BACKEND_SHA256: that file's sha256.  Written
- * by the Makefile.
+ * PLLLVM_BACKEND_BC=none; PLLLVM_BACKEND_SHA256 and PLLLVM_TYPES_SHA256: the
+ * sha256 of the two files the build made.  Written by the Makefile.
  */
 #include "plllvm_backend_stamp.h"
 
@@ -313,10 +313,14 @@ plllvm_jit_session_ensure(void)
 
 	LLVMGetVersion(&major, &minor, &patch);
 
-	read_result = bc_read(path, "plllvm_types.bc", NULL, &session.types_bc, &context,
-						  &mod, &read_error);
+	read_result = bc_read(path, "plllvm_types.bc",
+						  plllvm_types_bc_path != NULL && plllvm_types_bc_path[0] != '\0' ?
+						  NULL : PLLLVM_TYPES_SHA256,
+						  &session.types_bc, &context, &mod, &read_error);
 	if (read_result == 1)
 		open_error = read_error;
+	else if (read_result == 3)
+		open_error = pstrdup("the file is not the one the build made (sha256 differs)");
 	else
 	{
 		parse_failed = read_result == 2;

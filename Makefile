@@ -146,9 +146,10 @@ src/plllvm_types.bc: $(PLLLVM_TYPES_SRCS)
 # BACKEND_BC_WHY is empty when the bitcode can be built.
 #
 # src/plllvm_backend_stamp.h tells plllvm_jit.o whether the build expects the
-# file and its sha256: a session checks the installed file against it before
-# LLVM reads it, as LLVM's reader crashes on some damaged files.  It is
-# written only when its content changes, and plllvm_jit.o depends on it.
+# file, and the sha256 of it and of plllvm_types.bc: a session checks the
+# installed files against them before LLVM reads them, as LLVM's reader
+# crashes on some damaged files.  It is written only when its content changes,
+# and plllvm_jit.o depends on it.  A tool for sha256 is required.
 #
 PLLLVM_BACKEND_SRCS = utils/adt/int.c utils/adt/int8.c utils/adt/float.c
 BACKEND_PARTS = src/plllvm_backend.d
@@ -199,8 +200,10 @@ src/plllvm_backend.bc: FORCE
 ifeq ($(BACKEND_CHOICE),none)
 	@rm -f $@ src/plllvm_backend.info
 	@echo "plllvm: no plllvm_backend.bc (PLLLVM_BACKEND_BC=none): the operators call the server's own functions as they are"
-else
+else ifeq ($(BACKEND_CHOICE),bitcode)
 	@echo "plllvm: cannot build plllvm_backend.bc ($(BACKEND_BC_WHY)); give PG_SRC=<this server's source>, or PLLLVM_BACKEND_BC=none for slower operators (remembered until make clean)" >&2; exit 1
+else
+	@echo "plllvm: PLLLVM_BACKEND_BC is none or bitcode, not '$(BACKEND_CHOICE)'" >&2; exit 1
 endif
 endif
 
@@ -216,10 +219,16 @@ $(BACKEND_CHOICE_FILE): FORCE
 	  if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 # 0 or 1, and the checksum of the file built; replaced only when it changes
-$(BACKEND_STAMP_H): src/plllvm_backend.bc $(BACKEND_CHOICE_FILE)
-	@if [ "`sed -n 1p $(BACKEND_CHOICE_FILE)`" = none ]; then e=0; s=; \
-	else e=1; s=`if command -v shasum > /dev/null 2>&1; then shasum -a 256; else sha256sum; fi < src/plllvm_backend.bc | cut -d' ' -f1`; fi; \
-	printf '#define PLLLVM_BACKEND_EXPECTED %s\n#define PLLLVM_BACKEND_SHA256 "%s"\n' $$e "$$s" > $@.new; \
+SHA256SUM := $(shell if command -v shasum > /dev/null 2>&1; then echo 'shasum -a 256'; \
+	elif command -v sha256sum > /dev/null 2>&1; then echo sha256sum; fi)
+
+$(BACKEND_STAMP_H): src/plllvm_backend.bc src/plllvm_types.bc $(BACKEND_CHOICE_FILE)
+	@[ -n '$(SHA256SUM)' ] || { echo "plllvm: neither shasum nor sha256sum is installed" >&2; exit 1; }
+	@t=`$(SHA256SUM) < src/plllvm_types.bc | cut -d' ' -f1`; \
+	if [ "`sed -n 1p $(BACKEND_CHOICE_FILE)`" = none ]; then e=0; s=; \
+	else e=1; s=`$(SHA256SUM) < src/plllvm_backend.bc | cut -d' ' -f1`; fi; \
+	[ -n "$$t" ] && { [ $$e = 0 ] || [ -n "$$s" ]; } || { echo "plllvm: no sha256 of the bitcode" >&2; exit 1; }; \
+	printf '#define PLLLVM_BACKEND_EXPECTED %s\n#define PLLLVM_BACKEND_SHA256 "%s"\n#define PLLLVM_TYPES_SHA256 "%s"\n' $$e "$$s" "$$t" > $@.new; \
 	if cmp -s $@.new $@; then rm -f $@.new; else mv -f $@.new $@; fi
 
 # PGXS sets CPPFLAGS with override, so a plain += would be ignored
@@ -260,10 +269,10 @@ install-types: src/plllvm_types.bc
 install-build-info: install-lib install-types
 	{ echo "git_head=`git rev-parse HEAD`"; \
 	  echo "git_dirty=`git status --porcelain --untracked-files=no | wc -l | tr -d ' '`"; \
-	  echo "plllvm_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/$(MODULE_big)$(DLSUFFIX)' | cut -d' ' -f1`"; \
-	  echo "types_bc_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc' | cut -d' ' -f1`"; \
+	  echo "plllvm_sha256=`$(SHA256SUM) < '$(DESTDIR)$(pkglibdir)/$(MODULE_big)$(DLSUFFIX)' | cut -d' ' -f1`"; \
+	  echo "types_bc_sha256=`$(SHA256SUM) < '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_types.bc' | cut -d' ' -f1`"; \
 	  if [ -f src/plllvm_backend.bc ]; then \
-	    echo "backend_bc_sha256=`shasum -a 256 '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc' | cut -d' ' -f1`"; \
+	    echo "backend_bc_sha256=`$(SHA256SUM) < '$(DESTDIR)$(pkglibdir)/plllvm/plllvm_backend.bc' | cut -d' ' -f1`"; \
 	    echo "backend_bc_source=`head -n 1 src/plllvm_backend.info`"; \
 	  else echo "backend_bc_source=none"; fi; \
 	} > '$(DESTDIR)$(pkglibdir)/plllvm/build-info.txt'

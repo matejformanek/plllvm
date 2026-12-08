@@ -834,13 +834,15 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
 * When the bitcode cannot be built, `make` fails with the reason and the two
   ways out, unless `PLLLVM_BACKEND_BC=none` was given; the choice is remembered
   in `src/plllvm_backend.choice` until `make clean`, and the library is built
-  with `-DPLLLVM_BACKEND_EXPECTED=1` or `0` from it.
+  with `PLLLVM_BACKEND_EXPECTED` 1 or 0 from it, in `src/plllvm_backend_stamp.h`.
 * A session reads and checks the file once, when it first uses LLVM
-  (`backend_load()`, in `init_ms`). The installed file is hashed before LLVM
-  parses it and must have the sha256 the build recorded in
-  `src/plllvm_backend_stamp.h` (LLVM's reader crashes the process on some
-  damaged files, such as one flipped bit in a function block; an explicit
-  `plllvm.backend_bc_path` is not hashed). The installation replaces the files
+  (`backend_load()`, in `init_ms`). The installed `plllvm_backend.bc` and
+  `plllvm_types.bc` are hashed before LLVM parses them and must have the
+  sha256 the build recorded in `src/plllvm_backend_stamp.h` (LLVM's reader
+  crashes the process on some damaged files, such as one flipped bit in a
+  function block; a damaged types file is an ERROR, a damaged backend file a
+  WARNING). A file named by `plllvm.types_bc_path` or `plllvm.backend_bc_path`
+  is not hashed: the settings are superuser-only and the tests need them. The installation replaces the files
   by a rename, so no session sees one missing or half written. The file is
   then curated in memory: an entry becomes
   `linkonce_odr` and `alwaysinline`; every other external function loses its
