@@ -233,5 +233,26 @@ SELECT pr_self(5, 0) = 5;
 t
 COMMIT;
 RESET client_min_messages;
+-- another plugin in the slot: a routed function keeps its route, one never
+-- called before gets none; the switch plpgsql_jit = off is asked first.  The
+-- route is made after the CREATE, which moves the epoch
+CREATE FUNCTION pr_fp(n int) RETURNS int LANGUAGE plpgsql_jit AS $$
+BEGIN RETURN n; EXCEPTION WHEN others THEN RETURN 0; END $$;
+SELECT pr_one(1) = 1;
+t
+SET plllvm.debug_inject = foreign_plugin;
+SELECT pr_run('SELECT sum(pr_one(g)) FROM generate_series(1, 10) g',
+              'routed=10 plugin_fallbacks=0 declines=10') AND
+       (SELECT sum(pr_one(g)) = 55 FROM generate_series(1, 10) g);
+t
+SELECT pr_run('SELECT sum(pr_fp(g)) FROM generate_series(1, 10) g',
+              'routed=0 plugin_fallbacks=10');
+t
+RESET plllvm.debug_inject;
+SET plllvm.plpgsql_jit = off;
+SELECT pr_run('SELECT sum(pr_one(g)) FROM generate_series(1, 10) g',
+              'routed=0 calls=10');
+t
+RESET plllvm.plpgsql_jit;
 SELECT dblink_disconnect('other');
 OK

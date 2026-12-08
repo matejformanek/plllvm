@@ -379,13 +379,16 @@ plllvm_expr_stats(PG_FUNCTION_ARGS)
 Datum
 plllvm_pj_stats(PG_FUNCTION_ARGS)
 {
-	const plllvm_pj_counters *c = &plllvm_pj_count;
+	plllvm_pj_counters counters;
+	const plllvm_pj_counters *c = &counters;
 	TupleDesc	tupdesc;
 	Datum		values[20];
 	bool		nulls[20] = {0};
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
+
+	plllvm_pj_read_counters(&counters);
 
 	values[0] = Int64GetDatum(c->calls);
 	values[1] = Int64GetDatum(c->compiled_calls);

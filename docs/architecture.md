@@ -180,7 +180,8 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   sets the flag, and the next lookup of the same pointer (funccache reuses a
   struct in place) starts a new entry.
 * A declined function has a route: a record in an inline hash table
-  (simplehash) keyed by function, input collation and trigger, which lets the
+  (simplehash) keyed by function, input collation and trigger (hashed by one
+  multiply and a fold of its high bits into the low ones), which lets the
   handler send the call to `plpgsql_call_handler()` without our own
   `plpgsql_compile()` and its `pg_proc` lookup. Where the optimiser makes the
   call a tail call it is a branch (checked in the -O2 objdump). A route is
@@ -197,11 +198,18 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   Where funccache has a struct per argument types (polymorphic functions,
   RECORD arguments) only the first of the two applies, so a call site that
   keeps its `fn_extra` is routed and a fresh one is not.
-  `plllvm_pj_stats().routed` counts the calls that took a route.
-* `plllvm.plpgsql_jit` off, or a foreign plugin, sends the call to PL/pgSQL
-  before any entry is looked at, unless a compiled frame runs in the backend:
-  then the entry is identified, and the expressions its frames are running are
-  marked busy, as for any call from inside them.
+  `plllvm_pj_stats().routed` counts the calls that took a route. On such a
+  call the handler writes only that counter and the entry's `calls`;
+  `plllvm_pj_read_counters()` adds the routed calls to `calls`,
+  `interpreted_calls` and `declines`.
+* The handler asks in this order: `plllvm.plpgsql_jit`, the route, a foreign
+  plugin. Off sends the call to PL/pgSQL before any entry is looked at. A
+  foreign plugin does so only for a call that takes no route: a routed one
+  goes to `plpgsql_call_handler()` either way, where the plugin's callbacks
+  run, and counts as `routed`, not `plugin_fallbacks`. In both cases, if a
+  compiled frame runs in the backend, the entry is identified, and the
+  expressions its frames are running are marked busy, as for any call from
+  inside them.
 * The first call of a function is PL/pgSQL's, which plans what it runs. A
   function that its parse tree puts out of scope is declined at that call,
   with the reason: the call counts as a decline, and `last_path` is
