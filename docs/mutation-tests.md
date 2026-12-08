@@ -23,3 +23,27 @@ The bytes flipped by `check-backend-install` (byte 59630 of the backend file,
 15000 and 18944 of the types file, bit 5) crash LLVM's reader on the macOS
 files of this pin. The test asserts the checksum, not the crash: any other
 flip is refused as well.
+
+# Mutation proof of the guards of a route
+
+As above, for the handler and `plllvm_pj_read_counters()` in `plllvm_pj.c`,
+on a server with assertions. `pj_route` runs plain and under
+`plllvm.debug_inject = pj_verify_route`; a mutant named here fails both.
+
+| mutant | killed by |
+|---|---|
+| the route asked before `plllvm.plpgsql_jit` | `pj_route`, the switch off (`routed=0`) |
+| the foreign plugin asked before the route | `pj_route`, `routed=10 plugin_fallbacks=0` |
+| the `fn_extra` test of a hit dropped | `pj_route`, the `pr_row` count; the oracle also raises in the `pr_i` and `pr_self` blocks |
+| the epoch test dropped | `pj_route`, the counts of two triggers and of two collations, `compiled_calls=1` of `pr_oth` |
+| `+ routed` dropped from `calls`, `interpreted_calls` or `declines` | `pj_route`, `calls=10 declines=10 interpreted_calls=10 routed=10` |
+| `calls++` dropped with the switch off | `pj_route`, `routed=0 calls=10` |
+| `routable()` dropped from a hit | **survives** `installcheck-pj-once`, the oracle run of `installcheck-pj` and the fuzzer's route run (2000 programs) |
+
+`routable()` is redundant while the epoch test stands, and stays as a second
+guard. A route is made only for a routable entry. A declined entry starts no
+compiled frame, and its state changes only when it is built again, which moves
+the epoch, as the reset callback does when it marks one stale
+(`activation_end()` marks one stale without that, but only one that had a frame,
+which has no route). With the epoch test and `routable()` both dropped,
+`pr_flip` fails too, which the epoch test alone does not.
