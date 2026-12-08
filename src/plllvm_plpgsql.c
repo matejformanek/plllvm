@@ -11,12 +11,17 @@
  *
  * Notes:
  *
- * 1) The plugin takes the PLpgSQL_plugin slot when the library is loaded
- *    and chains the previous occupant: its callbacks are forwarded, and
+ * 1) The plugin takes the PLpgSQL_plugin slot when something needs it: at
+ *    the first time plllvm.expr_jit is on, or at the first call of a
+ *    plpgsql_jit function.  A slot that is occupied costs every PL/pgSQL
+ *    call, and a library that only sits loaded would pay it for nothing.
+ *    The previous occupant is chained: its callbacks are forwarded, and
  *    PL/pgSQL's helper pointers, which PL/pgSQL writes into the slot
- *    owner's struct only (plpgsql_estate_setup), are copied into it.  A
- *    plugin loaded later that overwrites the slot without chaining removes
- *    us without notice; plllvm_expr_stats() then shows not_in_slot.
+ *    owner's struct only (plpgsql_estate_setup), are copied into it.  The
+ *    slot is never given back, as a plugin loaded after us may hold our
+ *    struct as its previous one.  A plugin that is loaded after the take
+ *    and overwrites the slot without chaining removes us without notice;
+ *    plllvm_expr_stats() then shows not_in_slot.
  *
  * 2) func_setup replaces paramLI->paramCompile with a wrapper, which runs
  *    inside ExecInitExprWithParams().  On the ExprState of a simple
@@ -63,6 +68,7 @@ int64		plllvm_expr_declined = 0;
 
 static PLpgSQL_plugin **plugin_ptr = NULL;
 static PLpgSQL_plugin *prev_plugin = NULL;
+static bool taken = false;		/* true, once we are in the slot */
 
 /* the slot owner at the last func_setup that reached us */
 static PLpgSQL_plugin *seen_owner = NULL;
@@ -131,7 +137,7 @@ static const ExecEvalSubroutine trampolines[MAX_PARAMFUNCS] = {
 };
 
 /*
- * Take the slot
+ * Forwarders to the previous occupant of the slot
  *
  * The forwarders are set only for callbacks the previous plugin has, as
  * PL/pgSQL skips a NULL callback.  A plugin that sets its callbacks after
@@ -150,10 +156,40 @@ FORWARD(func_end, PLpgSQL_function)
 FORWARD(stmt_beg, PLpgSQL_stmt)
 FORWARD(stmt_end, PLpgSQL_stmt)
 
+/*
+ * Find the slot.  It is taken here only if plllvm.expr_jit was on before the
+ * library was loaded (a -c option or the configuration file); the assign
+ * hook has run by then, but could not find the slot.
+ */
 void
 plllvm_plpgsql_init(void)
 {
 	plugin_ptr = (PLpgSQL_plugin **) find_rendezvous_variable("PLpgSQL_plugin");
+
+	if (plllvm_expr_jit)
+		plllvm_plpgsql_take();
+}
+
+/*
+ * Assign hook of plllvm.expr_jit.  It runs for a boot value or a placeholder
+ * before plugin_ptr is set; _PG_init takes the slot then.
+ */
+void
+plllvm_expr_jit_assign(bool newval, void *extra)
+{
+	if (newval && plugin_ptr != NULL)
+		plllvm_plpgsql_take();
+}
+
+/*
+ * Put the plugin in the slot, once
+ */
+void
+plllvm_plpgsql_take(void)
+{
+	if (taken)
+		return;
+
 	prev_plugin = *plugin_ptr;
 
 	if (prev_plugin != NULL)
@@ -169,6 +205,7 @@ plllvm_plpgsql_init(void)
 	}
 
 	*plugin_ptr = &plugin;
+	taken = true;
 }
 
 /*
@@ -182,6 +219,8 @@ plllvm_plpgsql_state(void)
 {
 	PLpgSQL_plugin *owner = *plugin_ptr;
 
+	if (!taken)
+		return "unused";
 	if (owner == NULL || (owner != &plugin && owner != seen_owner))
 		return "not_in_slot";
 	if (paramfunc_conflict)
@@ -192,11 +231,14 @@ plllvm_plpgsql_state(void)
 /*
  * Is another plugin in the PL/pgSQL slot, or was one there before us?  Its
  * func_beg and stmt_beg do not run for compiled calls, so plpgsql_jit steps
- * aside: a debugger would never stop.
+ * aside: a debugger would never stop.  An empty slot reads as foreign, so the
+ * caller takes the slot first: load_plpgsql() runs before this in the
+ * handler.
  */
 bool
 plllvm_plpgsql_foreign_plugin(void)
 {
+	Assert(taken);
 	return plllvm_debug_inject == PLLLVM_INJECT_FOREIGN_PLUGIN ||
 		*plugin_ptr != &plugin || prev_plugin != NULL;
 }
@@ -207,6 +249,7 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 	PLpgSQL_plugin *owner = *plugin_ptr;
 	ParamListInfo params = estate->paramLI;
 
+	Assert(taken);
 	seen_owner = owner;
 
 	if (prev_plugin != NULL)

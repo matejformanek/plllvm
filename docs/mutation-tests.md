@@ -47,3 +47,30 @@ the epoch, as the reset callback does when it marks one stale
 (`activation_end()` marks one stale without that, but only one that had a frame,
 which has no route). With the epoch test and `routable()` both dropped,
 `pr_flip` fails too, which the epoch test alone does not.
+
+# Mutation proof of the lazy plugin slot
+
+As above, for the take in `plllvm_plpgsql.c` and `load_plpgsql()`, on a server
+with assertions.
+
+| mutant | killed by |
+|---|---|
+| `_PG_init` takes the slot again | `expr_plugin`, the state `unused` before and after `SET plllvm.expr_jit = off` |
+| the assign hook takes nothing | `expr_plugin`, the fired counts after `SET plllvm.expr_jit = on` |
+| the assign hook takes on `off` too | `expr_plugin`, the state after `SET plllvm.expr_jit = off` |
+| `_PG_init` ignores a value of `plllvm.expr_jit` set before the library | `expr_stats` with `EXPR_JIT` (`installed_ok`, `state_ok`) |
+| no take in `load_plpgsql()` | `pj_stats` (`compiled_ok`; nothing compiles with the slot empty) |
+| `plllvm_plpgsql_foreign_plugin()` asked before `load_plpgsql()` in the handler | `Assert(taken)` in `plllvm_plpgsql_foreign_plugin()`: every `plpgsql_jit` test crashes |
+| `_PG_init` writes the slot but not `taken` | `Assert(taken)` in `plugin_func_setup()`: every test that runs a PL/pgSQL function crashes |
+
+With `plllvm.expr_jit` off, the "off" configuration of `installcheck-plpgsql`
+no longer runs PL/pgSQL's tests with the slot taken; a taken slot with
+`expr_jit` off, the state of a backend that has used either feature, is run by
+`installcheck-plpgsql-pj` and the `plpgsql_jit` variants of `installcheck-pj`.
+The transaction and subtransaction callbacks are registered at load as before.
+
+Not built, as next asks: transaction and subtransaction callbacks registered
+at the first take instead of the load (`plllvm.c`, `_PG_init`); a cheaper take
+for backends with `plllvm.plpgsql_jit` off, which take at the first call of
+the handler; giving the slot back, which is not recommended (a plugin loaded
+later may hold our struct as its previous one).

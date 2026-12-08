@@ -219,18 +219,35 @@ tree, so the next transaction pays only a lookup. The code is never freed:
 `plllvm.expr_max_programs` caps it, and beyond the cap new expressions are
 interpreted. Each takes some tens of KiB.
 
-The library has to be loaded before the PL/pgSQL function starts: `LOAD
-'plllvm'`, `session_preload_libraries` or `shared_preload_libraries`. Once
-loaded, it takes PL/pgSQL's plugin slot (`PLpgSQL_plugin`), the one that
-debuggers and profilers use.
+Loading the library does not touch PL/pgSQL's plugin slot (`PLpgSQL_plugin`),
+the one that debuggers and profilers use, because an occupied slot costs
+every PL/pgSQL call 59.7 to 65.0 arm64 instructions on a small function,
+plus about 4 per executed statement (EXP-018, quiet window). plllvm takes it the first time
+`plllvm.expr_jit` is set on, or at the first call of a `LANGUAGE plpgsql_jit`
+function, and keeps it for the session. `plllvm.expr_jit` has to be on
+before the PL/pgSQL function starts; the library may be loaded by `LOAD`,
+`session_preload_libraries` or `shared_preload_libraries`.
 
-* A plugin loaded before plllvm is chained: its callbacks still run.
-* A plugin loaded after plllvm that chains keeps both working. One that
+* A plugin loaded before the take is chained: its callbacks still run.
+* A plugin loaded after the take that chains keeps both working. One that
   overwrites the slot turns expression JIT off without notice;
   `plllvm_expr_stats()` then shows `not_in_slot`.
-* pldebugger (`plugin_debugger`) overwrites the slot, so list it before
-  plllvm in `shared_preload_libraries` (or `LOAD` it first). plpgsql_check
-  chains and works in either order.
+* A plugin loaded after plllvm but before the take is chained, whatever it
+  does, so pldebugger (`plugin_debugger`) no longer displaces plllvm in that
+  window. After the take it does: list it before plllvm in
+  `shared_preload_libraries` (or `LOAD` it first) when `plllvm.expr_jit` is on
+  at the start. plpgsql_check chains and works in either order.
+* `state` is `unused` until the slot is taken, then `off`, `active`, or one
+  of the states below.
+* The take is never undone. A postmaster that took the slot
+  (`shared_preload_libraries` with `plllvm.expr_jit = on`, or a reload that
+  sets it) hands a taken slot to every backend it forks until it restarts,
+  and a `SET LOCAL plllvm.expr_jit = on` that is rolled back still leaves the
+  slot taken for the session.
+* Until the take, a PL/pgSQL call pays nothing for the slot. The transaction
+  and subtransaction callbacks stay registered from the load: a function
+  with an `EXCEPTION` block, or a call that is a transaction of its own,
+  still pays for them.
 * `state` is `declined:paramfunc` when PL/pgSQL's parameter functions are
   not what plllvm expects; expression JIT is then off for the session.
 * An expression evaluated once per transaction is never taken. Parallel

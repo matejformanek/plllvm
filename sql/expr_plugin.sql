@@ -28,12 +28,16 @@ RETURN (SELECT fired FROM plllvm_expr_stats());
 
 SELECT ep_fired() AS f0 \gset
 
--- off by default
+-- off by default, and the slot is free until something needs it
 SELECT state, fired, installed, compiled, declined, failures, capped,
        programs, compiled_evals
   FROM plllvm_expr_stats();
 SELECT ep_loop(10);
 SELECT ep_fired() = :f0 AS unchanged;
+
+-- setting it off is no use of it
+SET plllvm.expr_jit = off;
+SELECT state FROM plllvm_expr_stats();
 
 -- superuser only
 CREATE ROLE regress_plllvm_expr;
