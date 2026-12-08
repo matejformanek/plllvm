@@ -113,8 +113,10 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
 
 ## PL/pgSQL plugin (v0.2)
 
-* `_PG_init` takes the `PLpgSQL_plugin` rendezvous slot and keeps the
-  previous occupant. Its `func_beg`, `func_end`, `stmt_beg` and `stmt_end`
+* `_PG_init` only looks up the `PLpgSQL_plugin` rendezvous slot. The slot is
+  taken, once and for the session, when `plllvm.expr_jit` is first set on
+  (an assign hook) or at the first call of a `plpgsql_jit` function
+  (`load_plpgsql()`); the previous occupant is kept. Its `func_beg`, `func_end`, `stmt_beg` and `stmt_end`
   are forwarded only if it has them; before its `func_setup` it gets
   PL/pgSQL's helper pointers, which PL/pgSQL writes into the slot owner's
   struct only.

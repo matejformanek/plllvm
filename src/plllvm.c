@@ -193,7 +193,7 @@ _PG_init(void)
 							 &plllvm_expr_jit,
 							 false,
 							 PGC_SUSET, 0,
-							 NULL, NULL, NULL);
+							 NULL, plllvm_expr_jit_assign, NULL);
 
 	DefineCustomBoolVariable("plllvm.expr_eager",
 							 gettext_noop("Takes simple expressions at their first evaluation instead of the second, for testing."),

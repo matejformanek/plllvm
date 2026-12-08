@@ -25,7 +25,7 @@ $$;
 SELECT es_loop(10);
 SELECT es_loop(10);
 
-SELECT state = CASE WHEN s.jit THEN 'active' ELSE 'off' END AS state_ok,
+SELECT state = CASE WHEN s.jit THEN 'active' ELSE 'unused' END AS state_ok,
        CASE WHEN NOT s.jit THEN installed = 0
             WHEN s.eager OR NOT s.discard THEN installed > 0
             ELSE true

@@ -632,6 +632,13 @@ load_plpgsql(void)
 	if (call_handler_p != NULL)
 		return;
 
+	/*
+	 * Before the first call into PL/pgSQL: it writes its helper pointers into
+	 * the slot owner, which compiled code needs, and the foreign plugin test
+	 * reads the slot.
+	 */
+	plllvm_plpgsql_take();
+
 	compile_p = (plpgsql_compile_t)
 		load_external_function(lib, "plpgsql_compile", true, NULL);
 	stmt_typename_p = (plpgsql_stmt_typename_t)
