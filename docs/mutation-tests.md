@@ -74,11 +74,12 @@ the `check-pj-cmodule` pins: it chains the slot's occupant or overwrites it.
 | the borrow into an occupied slot | `check-pj-cmodule`, `occupied` (the probe gets no callback) |
 | the borrow does not set `in_slot` | `check-pj-cmodule`: the take after it chains the struct to itself and the backend crashes in `func_setup` |
 | `plllvm_plpgsql_foreign_plugin()` reads an empty slot as foreign | `pj_stats` (`compiled_ok`), `check-pj-cmodule` |
-| `plllvm_plpgsql_foreign_plugin()` reads an empty, unlearnt slot as not foreign (the whole test) | `check-pj-cmodule`, `vacated` and `vacated_lent` (SIGSEGV) |
-| the `plugin.eval_datum == NULL` term dropped | `check-pj-cmodule`, `chained_lent_left` (SIGSEGV; `orig_compile` is learnt through a chaining probe, the helpers are not) |
-| the `orig_compile == NULL` term dropped | equivalent: PL/pgSQL writes `eval_datum` into our struct just before it calls our `func_setup`, which sets `orig_compile` first of all, and nothing calls the route in between, so `eval_datum != NULL` implies `orig_compile != NULL` |
+| `plllvm_plpgsql_foreign_plugin()` reads an empty, unlearnt slot as not foreign (the whole unlearnt test) | `check-pj-cmodule`, `vacated` and `vacated_lent` (`Assert` in `plllvm_pj_plugin()` on a cassert server, SIGSEGV without) |
+| the `plugin.eval_datum == NULL` term dropped | `check-pj-cmodule`, `chained_lent_left` (`Assert` in `plllvm_pj_plugin()` on a cassert server, SIGSEGV without; `orig_compile` is learnt through a chaining probe, the helpers are not) |
+| the `orig_compile == NULL` term dropped | equivalent: with no previous plugin, `func_setup` sets `orig_compile` first; with one, the `prev_plugin` term already reads the slot as foreign |
 | the state of a returned slot is `unused` | `pj_stats` (`slot_ok`) |
 | the give-back with expression JIT on | equivalent: a lend ends at the take, which the assign hook makes at once, and `Assert(!plllvm_expr_jit)` at the give-back never fires in `verify` |
+| the `prev_plugin != NULL` term dropped | `check-pj-cmodule`, `taken_prev` (the pin reads false: `plugin_fallbacks` stays 0 and the probe is not stepped aside) |
 | the take does not chain the occupant of the slot | `check-pj-cmodule`, `overwritten_then_taken` (the probe that overwrote the free slot loses its callbacks) |
 
 With `plllvm.expr_jit` off, the "off" configuration of `installcheck-plpgsql`
