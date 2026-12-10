@@ -232,7 +232,8 @@ A `LANGUAGE plpgsql_jit` function does not need the slot per call, only once,
 to learn what PL/pgSQL gives to the slot owner. At its first call plllvm
 borrows an empty slot and gives it back when PL/pgSQL starts the function,
 or the next one if that call fails first. A slot with a plugin in it is not
-borrowed: the function is left to PL/pgSQL, as below.
+borrowed: the function is left to PL/pgSQL, as below, also when that plugin
+later leaves the slot empty before plllvm has learnt what it needs.
 
 * A plugin loaded before the take is chained: its callbacks still run.
 * A plugin loaded after the take that chains keeps both working. One that

@@ -16,7 +16,9 @@
 # slot: a PL/pgSQL plugin that is loaded when plpgsql_jit has lent the slot
 #   back, before it borrows it, or after a first call that failed before
 #   PL/pgSQL set it up (slot_probe.c).  It must get every callback, whether
-#   it chains or overwrites.
+#   it chains or overwrites.  One that leaves the slot empty before
+#   plpgsql_jit has learnt from a func_setup must not let compiled code run
+#   (it would call helpers that are not there).
 #
 # usage: pj_cmodule_pins.sh <pg bindir> <port> [opt level]
 set -e
@@ -128,6 +130,17 @@ CREATE FUNCTION sp_g(n int) RETURNS int LANGUAGE plpgsql AS \$\$
 DECLARE s int := 0;
 BEGIN
   FOR i IN 1..n LOOP s := s + i; END LOOP;
+  RETURN s;
+END \$\$;
+CREATE TABLE sp_t (a int);
+INSERT INTO sp_t VALUES (1), (2);
+CREATE FUNCTION sp_rec(n int) RETURNS int LANGUAGE plpgsql_jit AS \$\$
+DECLARE r record; s int := 0;
+BEGIN
+  FOR r IN SELECT a FROM sp_t LOOP
+    UPDATE sp_t SET a = a WHERE a = r.a + n - n;
+    s := s + r.a;
+  END LOOP;
   RETURN s;
 END \$\$;
 SET check_function_bodies = off;
@@ -248,5 +261,27 @@ SET plllvm.expr_jit = on;
 SELECT sp_g(1000);
 SELECT (SELECT state FROM plllvm_expr_stats()), (SELECT fired > 0 FROM plllvm_expr_stats()),
   slot_probe('beg') = 1 AND slot_probe('end') = 1;"
+
+# a probe in the slot at the first call leaves it: nothing was learnt, so the
+# calls that follow are left to PL/pgSQL (a crash otherwise)
+slot_pin vacated "t|t" "$probe_load
+SELECT sp_rec(1);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 4 FROM plllvm_pj_stats());"
+
+# the first call fails before the setup, so the slot stays lent; a probe that
+# overwrites it leaves it, with nothing learnt
+slot_pin vacated_lent "t|t" "SELECT sp_bad();
+SET slot_probe.overwrite = on;
+$probe_load
+SELECT sp_g(3);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 1 FROM plllvm_pj_stats());"
 
 exit $rc

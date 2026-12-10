@@ -127,7 +127,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   `plllvm.expr_jit` on has no plugin in the slot after its first call. The
   helpers are addresses of static functions and `paramCompile` is always
   `plpgsql_param_compile`, so compiled code reads them from our struct while
-  the slot is empty. A slot with a plugin in it is not borrowed, and
+  the slot is empty, but only after a `func_setup` has taught us: until then an
+  empty slot counts as foreign (a plugin that took the slot first and left it
+  would otherwise let compiled code read helpers that are not there). A slot with a plugin in it is not borrowed, and
   `plllvm_plpgsql_foreign_plugin()` reads it at each call: such a plugin
   is the reason the function is left to PL/pgSQL. The take by expression JIT
   ends a lend; the give-back is skipped when a plugin that chained us owns

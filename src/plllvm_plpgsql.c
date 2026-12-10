@@ -254,15 +254,20 @@ plllvm_plpgsql_state(void)
 /*
  * Is another plugin in the PL/pgSQL slot, or was one there before us?  Its
  * func_beg and stmt_beg do not run for compiled calls, so plpgsql_jit steps
- * aside: a debugger would never stop.  An empty slot is not foreign: the
- * slot is lent to us and given back.
+ * aside: a debugger would never stop.  An empty slot is not foreign once we
+ * have learnt what PL/pgSQL gives to the slot owner (paramCompile, and the
+ * helpers in our struct, which PL/pgSQL writes only while we own the slot):
+ * the slot was lent to us and given back.  Before that it counts as foreign,
+ * as compiled code would read helpers that are not there.
  */
 bool
 plllvm_plpgsql_foreign_plugin(void)
 {
 	return plllvm_debug_inject == PLLLVM_INJECT_FOREIGN_PLUGIN ||
 		prev_plugin != NULL ||
-		(*plugin_ptr != NULL && *plugin_ptr != &plugin);
+		(*plugin_ptr != &plugin &&
+		 (*plugin_ptr != NULL || orig_compile == NULL ||
+		  plugin.eval_datum == NULL));
 }
 
 static void
@@ -331,9 +336,9 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
  * For plpgsql_jit (plllvm_pj_rc.c): our plugin struct, in which PL/pgSQL
  * stores its functions at the setup of an execution, and its paramCompile
  * and paramFetch.  Compiled code runs only while no other plugin is in the
- * slot (plllvm_plpgsql_foreign_plugin()) and after an interpreted call of
- * its function, so all three are there, also when the slot is empty: they are
- * written once and do not change.
+ * slot, and not before func_setup has taught us (both in
+ * plllvm_plpgsql_foreign_plugin()), so all three are there, also when the
+ * slot is empty: they are written once and do not change.
  */
 PLpgSQL_plugin *
 plllvm_pj_plugin(void)
