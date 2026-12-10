@@ -56,8 +56,9 @@ without that, but only one that had a frame, which has no route).
 
 # Mutation proof of the lazy plugin slot
 
-As above, for the take in `plllvm_plpgsql.c` and `load_plpgsql()`, on a server
-with assertions.
+As above, for the take and the lend in `plllvm_plpgsql.c` and
+`load_plpgsql()`, on a server with assertions. `slot_probe.c` is the plugin of
+the `check-pj-cmodule` pins: it chains the slot's occupant or overwrites it.
 
 | mutant | killed by |
 |---|---|
@@ -65,18 +66,31 @@ with assertions.
 | the assign hook takes nothing | `expr_plugin`, the fired counts after `SET plllvm.expr_jit = on` |
 | the assign hook takes on `off` too | `expr_plugin`, the state after `SET plllvm.expr_jit = off` |
 | `_PG_init` ignores a value of `plllvm.expr_jit` set before the library | `expr_stats` with `EXPR_JIT` (`installed_ok`, `state_ok`) |
-| no take in `load_plpgsql()` | `pj_stats` (`compiled_ok`; nothing compiles with the slot empty) |
-| `plllvm_plpgsql_foreign_plugin()` asked before `load_plpgsql()` in the handler | `Assert(taken)` in `plllvm_plpgsql_foreign_plugin()`: every `plpgsql_jit` test crashes |
-| `_PG_init` writes the slot but not `taken` | `Assert(taken)` in `plugin_func_setup()`: every test that runs a PL/pgSQL function crashes |
+| no borrow in `load_plpgsql()` | `pj_stats` (`slot_ok`, `compiled_ok`: nothing compiles without `paramCompile`), `check-pj-cmodule` |
+| the slot given back before `paramCompile` is learnt | `pj_stats` (`slot_ok`), `check-pj-cmodule` |
+| the slot not given back | `pj_stats` (`slot_ok`: `off`, not `free`), `check-pj-cmodule` |
+| given back without the test that plllvm still owns the slot | `check-pj-cmodule`, `chained_while_lent` (the probe that chained plllvm loses its callbacks) |
+| `plllvm_plpgsql_take()` does not end the lend | `check-pj-cmodule`, `take_ends_lend` (`free`, not `off`) |
+| the borrow into an occupied slot | `check-pj-cmodule`, `occupied` (the probe gets no callback) |
+| the borrow does not set `in_slot` | `check-pj-cmodule`: the take after it chains the struct to itself and the backend crashes in `func_setup` |
+| `plllvm_plpgsql_foreign_plugin()` reads an empty slot as foreign | `pj_stats` (`compiled_ok`), `check-pj-cmodule` |
+| the state of a returned slot is `unused` | `pj_stats` (`slot_ok`) |
+| the give-back with expression JIT on | equivalent: a lend ends at the take, which the assign hook makes at once, and `Assert(!plllvm_expr_jit)` at the give-back never fires in `verify` |
+| the take does not chain the occupant of the slot | `check-pj-cmodule`, `overwritten_then_taken` (the probe that overwrote the free slot loses its callbacks) |
 
 With `plllvm.expr_jit` off, the "off" configuration of `installcheck-plpgsql`
-no longer runs PL/pgSQL's tests with the slot taken; a taken slot with
-`expr_jit` off, the state of a backend that has used either feature, is run by
-`installcheck-plpgsql-pj` and the `plpgsql_jit` variants of `installcheck-pj`.
-The transaction and subtransaction callbacks are registered at load as before.
+runs with an untaken slot, and `installcheck-plpgsql-pj` with a free one. The
+state taken and then off has no full-suite run: `expr_plugin` is its cover, in
+the block "off again" and in the state after the `RESET`. The transaction and
+subtransaction callbacks are registered at load as before.
+
+Not tested: a library that is loaded while the first call of a `plpgsql_jit`
+function is compiled, between the borrow and the first `func_setup`, and
+chains plllvm there. Its later call into our `func_setup` finds the slot
+empty or its own. No library of this build loads that way, and the give-back
+tests that plllvm is still the owner.
 
 Not built, as next asks: transaction and subtransaction callbacks registered
-at the first take instead of the load (`plllvm.c`, `_PG_init`); a cheaper take
-for backends with `plllvm.plpgsql_jit` off, which take at the first call of
-the handler; giving the slot back, which is not recommended (a plugin loaded
-later may hold our struct as its previous one).
+at the first take instead of the load (`plllvm.c`, `_PG_init`); expression JIT
+giving the slot back when it is turned off, which needs a guard against a
+plugin that holds our struct as its previous one.
