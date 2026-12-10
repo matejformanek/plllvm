@@ -74,6 +74,7 @@ the `check-pj-cmodule` pins: it chains the slot's occupant or overwrites it.
 | the borrow into an occupied slot | `check-pj-cmodule`, `occupied` (the probe gets no callback) |
 | the borrow does not set `in_slot` | `check-pj-cmodule`: the take after it chains the struct to itself and the backend crashes in `func_setup` |
 | `plllvm_plpgsql_foreign_plugin()` reads an empty slot as foreign | `pj_stats` (`compiled_ok`), `check-pj-cmodule` |
+| `plllvm_plpgsql_foreign_plugin()` reads an empty, unlearnt slot as not foreign | `check-pj-cmodule`, `vacated` and `vacated_lent` (SIGSEGV) |
 | the state of a returned slot is `unused` | `pj_stats` (`slot_ok`) |
 | the give-back with expression JIT on | equivalent: a lend ends at the take, which the assign hook makes at once, and `Assert(!plllvm_expr_jit)` at the give-back never fires in `verify` |
 | the take does not chain the occupant of the slot | `check-pj-cmodule`, `overwritten_then_taken` (the probe that overwrote the free slot loses its callbacks) |
@@ -88,7 +89,9 @@ Not tested: a library that is loaded while the first call of a `plpgsql_jit`
 function is compiled, between the borrow and the first `func_setup`, and
 chains plllvm there. Its later call into our `func_setup` finds the slot
 empty or its own. No library of this build loads that way, and the give-back
-tests that plllvm is still the owner.
+tests that plllvm is still the owner. An empty slot counts as foreign until
+the first `func_setup` has taught plpgsql_jit, so a plugin that leaves the
+slot early costs the fallback, not a crash.
 
 Not built, as next asks: transaction and subtransaction callbacks registered
 at the first take instead of the load (`plllvm.c`, `_PG_init`); expression JIT

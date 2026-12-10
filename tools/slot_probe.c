@@ -2,7 +2,8 @@
  * A PL/pgSQL plugin that counts func_beg and func_end, for
  * pj_cmodule_pins.sh.  It chains the plugin that was in the slot when the
  * module was loaded, as plpgsql_check does, or overwrites it, as pldebugger
- * does, if slot_probe.overwrite is on.
+ * does, if slot_probe.overwrite is on.  slot_probe('leave') empties the slot
+ * again.
  */
 #include "postgres.h"
 #include "fmgr.h"
@@ -60,6 +61,14 @@ Datum
 slot_probe(PG_FUNCTION_ARGS)
 {
 	const char *what = text_to_cstring(PG_GETARG_TEXT_PP(0));
+
+	/* leave the slot, as a plugin that is switched off does */
+	if (strcmp(what, "leave") == 0)
+	{
+		if (*slot == &probe)
+			*slot = NULL;
+		PG_RETURN_INT64(0);
+	}
 
 	PG_RETURN_INT64(strcmp(what, "beg") == 0 ? nbeg : nend);
 }
