@@ -115,6 +115,7 @@ extern int64 plllvm_expr_fired;
 extern int64 plllvm_expr_declined;
 extern void plllvm_plpgsql_init(void);
 extern void plllvm_plpgsql_take(void);
+extern void plllvm_plpgsql_borrow(void);
 extern void plllvm_expr_jit_assign(bool newval, void *extra);
 extern const char *plllvm_plpgsql_state(void);
 extern bool plllvm_plpgsql_foreign_plugin(void);

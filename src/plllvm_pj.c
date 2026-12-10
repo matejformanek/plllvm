@@ -652,10 +652,10 @@ load_plpgsql(void)
 
 	/*
 	 * Before the first call into PL/pgSQL: it writes its helper pointers into
-	 * the slot owner, which compiled code needs, and the foreign plugin test
-	 * reads the slot.
+	 * the slot owner, which compiled code needs.  The slot is given back at
+	 * that call.
 	 */
-	plllvm_plpgsql_take();
+	plllvm_plpgsql_borrow();
 
 	/* the handler reads the route table without a test */
 	if (entries == NULL)
