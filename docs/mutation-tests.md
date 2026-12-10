@@ -41,6 +41,8 @@ on a server with assertions. `pj_route` runs plain and under
 | `r->fresh` ignores `per_argtypes` | `pj_route` |
 | `route_fill()` without `routable()` | `pj_route` |
 | the `fn_hashkey` test of a fresh hit, an `Assert` | never fires in `verify`, the oracle and `fuzz-pj` runs included; inverted, it fails every test with a fresh route |
+| `route_fill()` does not clear `last_route` | `pj_route`, the `pr_poly` block (two structs of one key, `declines=5 routed=0`) |
+| the copy `last_route` used without its epoch test | `pj_route`, `routed>0` of the thrashing `pr_t` |
 | `load_plpgsql()` without `pj_init()` | `Assert(routes != NULL)` in the handler: `installcheck-pj-once` |
 
 The hit tests the epoch and the identity of the struct (`fn_extra`), and

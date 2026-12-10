@@ -222,6 +222,13 @@ plllvm_pj_counters plllvm_pj_count;
 
 static HTAB *entries = NULL;
 static route_hash *routes = NULL;
+
+/*
+ * A copy of the route of the last hit, as a loop mostly calls one declined
+ * function.  Not a pointer: simplehash moves its elements.  Epoch 0 matches
+ * nothing (proc_epoch starts at 1).
+ */
+static PjRoute last_route;
 static MemoryContext pj_cxt = NULL;
 static plpgsql_compile_t compile_p = NULL;
 static plpgsql_call_handler_t call_handler_p = NULL;
@@ -314,6 +321,7 @@ Datum
 plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 {
 	PjRoute    *r;
+	PjRouteKey	key;
 
 	if (unlikely(call_handler_p == NULL))
 		load_plpgsql();
@@ -338,7 +346,15 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 	 * in there.
 	 */
 	Assert(routes != NULL);
-	r = route_lookup(routes, route_key(fcinfo));
+	key = route_key(fcinfo);
+	if (last_route.epoch == proc_epoch && route_equal_key(key, last_route.key))
+		r = &last_route;
+	else
+	{
+		r = route_lookup(routes, key);
+		if (r != NULL && r->epoch == proc_epoch)
+			last_route = *r;
+	}
 	if (r != NULL && r->epoch == proc_epoch)
 	{
 		PjEntry    *e = r->e;
@@ -524,6 +540,8 @@ route_fill(PLpgSQL_function *func, PjEntry *e, bool fresh)
 	key.fn_oid = hk->funcOid;
 	key.collation = hk->inputCollation;
 	key.trigger = hk->trigOid;
+	/* a refill in one epoch may change e or fresh of a key */
+	last_route.epoch = 0;
 	r = route_insert(routes, key, &found);
 	r->epoch = proc_epoch;
 	r->fresh = fresh && !e->per_argtypes;

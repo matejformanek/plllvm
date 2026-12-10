@@ -187,8 +187,11 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   (simplehash) keyed by function, input collation and trigger (hashed by one
   multiply and a fold of its high bits into the low ones), which lets the
   handler send the call to `plpgsql_call_handler()` without our own
-  `plpgsql_compile()` and its `pg_proc` lookup. Where the optimiser makes the
-  call a tail call it is a branch (checked in the -O2 objdump). A hit reads
+  `plpgsql_compile()` and its `pg_proc` lookup. The route of the last hit is
+  also kept as a copy (simplehash moves its elements, so not as a pointer),
+  and a call of the same key finds it without hashing; the copy is dropped by
+  `route_fill()` and ignored once the stamp below moves. Where the optimiser
+  makes the call a tail call it is a branch (checked in the -O2 objdump). A hit reads
   the route and the entry's `func` and `calls`, which sit side by side, and
   nothing of the struct. A route is
   stamped with a counter that every `PROCOID` invalidation bumps, and is
