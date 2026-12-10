@@ -262,6 +262,18 @@ SELECT sp_g(1000);
 SELECT (SELECT state FROM plllvm_expr_stats()), (SELECT fired > 0 FROM plllvm_expr_stats()),
   slot_probe('beg') = 1 AND slot_probe('end') = 1;"
 
+# the take chained a probe that overwrote the free slot: prev_plugin is set,
+# the slot holds our struct, and plpgsql_jit steps aside (a debugger would
+# never stop)
+slot_pin taken_prev "t|t" "SELECT sp_f(1);
+SET slot_probe.overwrite = on;
+$probe_load
+SET plllvm.expr_jit = on;
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT slot_probe('beg') = 3, (SELECT plugin_fallbacks >= 3 FROM plllvm_pj_stats());"
+
 # a probe in the slot at the first call leaves it: nothing was learnt, so the
 # calls that follow are left to PL/pgSQL (a crash otherwise)
 slot_pin vacated "t|t" "$probe_load
