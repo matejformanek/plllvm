@@ -38,15 +38,21 @@ on a server with assertions. `pj_route` runs plain and under
 | the epoch test dropped | `pj_route`, the counts of two triggers and of two collations, `compiled_calls=1` of `pr_oth` |
 | `+ routed` dropped from `calls`, `interpreted_calls` or `declines` | `pj_route`, `calls=10 declines=10 interpreted_calls=10 routed=10` |
 | `calls++` dropped with the switch off | `pj_route`, `routed=0 calls=10` |
-| `routable()` dropped from a hit | **survives** `installcheck-pj-once`, the oracle run of `installcheck-pj` and the fuzzer's route run (2000 programs) |
+| `r->fresh` ignores `per_argtypes` | `pj_route` |
+| `route_fill()` without `routable()` | `pj_route` |
+| the `fn_hashkey` test of a fresh hit, an `Assert` | never fires in `verify`, the oracle and `fuzz-pj` runs included; inverted, it fails every test with a fresh route |
+| `load_plpgsql()` without `pj_init()` | `Assert(routes != NULL)` in the handler: `installcheck-pj-once` |
 
-`routable()` is redundant while the epoch test stands, and stays as a second
-guard. A route is made only for a routable entry. A declined entry starts no
-compiled frame, and its state changes only when it is built again, which moves
-the epoch, as the reset callback does when it marks one stale
-(`activation_end()` marks one stale without that, but only one that had a frame,
-which has no route). With the epoch test and `routable()` both dropped,
-`pr_flip` fails too, which the epoch test alone does not.
+The hit tests the epoch and the identity of the struct (`fn_extra`), and
+asserts the rest. `routable()` and `fn_hashkey != NULL` are `Assert`s there,
+because they follow from the epoch and from `route_fill()`, which tests
+`routable()` before it makes a route. That test is not redundant: a function
+may be declined while a compiled frame of it runs (`decline()` with
+`use_count != 0`) and then deopt back to `PJ_SEEN` in that frame, and neither
+moves the epoch. A declined entry otherwise starts no compiled frame, and its
+state changes only when it is built again, which moves the epoch, as the reset
+callback does when it marks one stale (`activation_end()` marks one stale
+without that, but only one that had a frame, which has no route).
 
 # Mutation proof of the lazy plugin slot
 
