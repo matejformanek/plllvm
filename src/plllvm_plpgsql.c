@@ -343,6 +343,7 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 PLpgSQL_plugin *
 plllvm_pj_plugin(void)
 {
+	Assert(plugin.eval_datum != NULL);
 	return &plugin;
 }
 
