@@ -284,4 +284,16 @@ SELECT sp_rec(1);
 SELECT sp_rec(1);
 SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 1 FROM plllvm_pj_stats());"
 
+# the slot is lent, a probe chains plllvm, and it leaves: plllvm has learnt
+# paramCompile through it, but the helpers went into the probe's struct, so
+# the calls that follow are left to PL/pgSQL
+slot_pin chained_lent_left "t|t" "SELECT sp_bad();
+$probe_load
+SELECT sp_g(1);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 4 FROM plllvm_pj_stats());"
+
 exit $rc
