@@ -118,6 +118,7 @@ typedef struct PjEventFold
 typedef struct PjEntry
 {
 	PLpgSQL_function *func;		/* hash key */
+	int64		calls;			/* next to func: a route hit reads both */
 	PjCtx	   *top;			/* innermost compiled frame */
 	bool		stale;			/* true, when fn_cxt is gone */
 	PjState		state;
@@ -127,7 +128,6 @@ typedef struct PjEntry
 	Oid			fn_oid;
 	Oid			collation;
 	char	   *signature;		/* in fn_cxt */
-	int64		calls;
 	int64		compiled_calls;
 	int64		deopts;
 	int64		guard_misses;
@@ -313,6 +313,8 @@ trigger_event(TriggerData *td)
 Datum
 plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 {
+	PjRoute    *r;
+
 	if (unlikely(call_handler_p == NULL))
 		load_plpgsql();
 
@@ -335,28 +337,25 @@ plllvm_pj_call_handler(PG_FUNCTION_ARGS)
 	 * plpgsql_call_handler(), as it would with a plugin, whose callbacks run
 	 * in there.
 	 */
-	if (routes != NULL)
+	Assert(routes != NULL);
+	r = route_lookup(routes, route_key(fcinfo));
+	if (r != NULL && r->epoch == proc_epoch)
 	{
-		PjRoute    *r = route_lookup(routes, route_key(fcinfo));
+		PjEntry    *e = r->e;
+		void	   *x = fcinfo->flinfo->fn_extra;
 
-		if (r != NULL && r->epoch == proc_epoch)
+		if (x == e->func || (x == NULL && r->fresh))
 		{
-			PjEntry    *e = r->e;
-			void	   *x = fcinfo->flinfo->fn_extra;
+			/* the epoch and route_fill() cover these: docs/mutation-tests.md */
+			Assert(routable(e));
+			Assert(x != NULL || e->func->cfunc.fn_hashkey != NULL);
+			if (PJ_ORACLE)
+				route_verify(fcinfo, e);
 
-			if (routable(e) &&
-				(x == e->func ||
-				 (x == NULL && r->fresh && !e->per_argtypes &&
-				  e->func->cfunc.fn_hashkey != NULL)))
-			{
-				if (PJ_ORACLE)
-					route_verify(fcinfo, e);
-
-				/* the other counters get it in plllvm_pj_read_counters() */
-				plllvm_pj_count.routed++;
-				e->calls++;
-				return call_handler_p(fcinfo);
-			}
+			/* the other counters get it in plllvm_pj_read_counters() */
+			plllvm_pj_count.routed++;
+			e->calls++;
+			return call_handler_p(fcinfo);
 		}
 	}
 
@@ -502,13 +501,14 @@ route_key(FunctionCallInfo fcinfo)
  * struct has in funccache.  Not one that funccache has dropped (it clears
  * fn_hashkey) or that has a frame running.  A call with no fn_extra gets the
  * struct funccache holds for the key, and only a route made from such a call
- * may serve one (fresh): a struct that funccache rebuilt in place while an
- * older call site kept it can show a key that the hash holds another struct
- * for.  Every entry built (entry_get) or dropped (entry_reset_callback) moves
- * proc_epoch, and a struct that may run a frame of ours has an entry, so a
- * route is older than any rebuild of the struct it names.  Where several
- * structs share the key (per_argtypes), the route names the last one filled,
- * and a call of another one misses and fills it again.
+ * may serve one (fresh; never where funccache has a struct per argument
+ * types): a struct that funccache rebuilt in place while an older call site
+ * kept it can show a key that the hash holds another struct for.  Every entry
+ * built (entry_get) or dropped (entry_reset_callback) moves proc_epoch, and a
+ * struct that may run a frame of ours has an entry, so a route is older than
+ * any rebuild of the struct it names.  Where several structs share the key
+ * (per_argtypes), the route names the last one filled, and a call of another
+ * one misses and fills it again.
  */
 static void
 route_fill(PLpgSQL_function *func, PjEntry *e, bool fresh)
@@ -526,7 +526,7 @@ route_fill(PLpgSQL_function *func, PjEntry *e, bool fresh)
 	key.trigger = hk->trigOid;
 	r = route_insert(routes, key, &found);
 	r->epoch = proc_epoch;
-	r->fresh = fresh;
+	r->fresh = fresh && !e->per_argtypes;
 	r->e = e;
 }
 
@@ -639,6 +639,10 @@ load_plpgsql(void)
 	 */
 	plllvm_plpgsql_take();
 
+	/* the handler reads the route table without a test */
+	if (entries == NULL)
+		pj_init();
+
 	compile_p = (plpgsql_compile_t)
 		load_external_function(lib, "plpgsql_compile", true, NULL);
 	stmt_typename_p = (plpgsql_stmt_typename_t)
@@ -672,28 +676,39 @@ plllvm_pj_err_condition(const char *condname)
 	return err_condition_p(condname, true);
 }
 
+/*
+ * Both tables are published together at the end: an error from the second
+ * one leaves both unset, and the next call starts again.
+ */
 static void
 pj_init(void)
 {
 	HASHCTL		ctl = {0};
+	HTAB	   *e;
+	route_hash *r;
 
-	Assert(entries == NULL);
+	Assert(entries == NULL && routes == NULL);
 
-	pj_cxt = AllocSetContextCreate(TopMemoryContext,
-								   "plllvm - pj entries context",
-								   ALLOCSET_DEFAULT_SIZES);
+	if (pj_cxt == NULL)
+		pj_cxt = AllocSetContextCreate(TopMemoryContext,
+									   "plllvm - pj entries context",
+									   ALLOCSET_DEFAULT_SIZES);
+	else
+		MemoryContextReset(pj_cxt);
 	ctl.keysize = sizeof(PLpgSQL_function *);
 	ctl.entrysize = sizeof(PjEntry);
 	ctl.hcxt = pj_cxt;
-	entries = hash_create("plllvm plpgsql_jit entries", 64, &ctl,
-						  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	routes = route_create(pj_cxt, 64, NULL);
+	e = hash_create("plllvm plpgsql_jit entries", 64, &ctl,
+					HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	r = route_create(pj_cxt, 64, NULL);
 
 	CacheRegisterSyscacheCallback(PROCOID, exec_inval_callback, (Datum) 0);
 	CacheRegisterSyscacheCallback(AUTHMEMROLEMEM, exec_inval_callback,
 								  (Datum) 0);
 	CacheRegisterSyscacheCallback(AUTHOID, exec_inval_callback, (Datum) 0);
 	CacheRegisterSyscacheCallback(DATABASEOID, exec_inval_callback, (Datum) 0);
+	entries = e;
+	routes = r;
 }
 
 static void

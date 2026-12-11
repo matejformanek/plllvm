@@ -188,10 +188,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   multiply and a fold of its high bits into the low ones), which lets the
   handler send the call to `plpgsql_call_handler()` without our own
   `plpgsql_compile()` and its `pg_proc` lookup. Where the optimiser makes the
-  call a tail call it is a branch (checked in the -O2 objdump). In clang's
-  arm64 -O2 build with frame pointers a routed call runs 66 instructions of
-  the handler where `fn_extra` names the struct, and 74 at a fresh site (a
-  diagnostic count, not a result). A route is
+  call a tail call it is a branch (checked in the -O2 objdump). A hit reads
+  the route and the entry's `func` and `calls`, which sit side by side, and
+  nothing of the struct. A route is
   stamped with a counter that every `PROCOID` invalidation bumps, and is
   ignored when the stamp differs. One made after an invalidation, before
   PL/pgSQL has read `pg_proc` again, may name a struct that PL/pgSQL rebuilds
@@ -201,7 +200,9 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
   from a call with none too, and the struct still shows a funccache key. The
   counter moves whenever an entry is built or its function goes, which is
   also when funccache rebuilds a function in place that may run a compiled
-  frame. The entry must be declined and no compiled frame of it may run.
+  frame. `route_fill()` makes a route only for an entry that is declined with
+  no compiled frame running; the hit does not test that again, and an
+  assertion build does (and the oracle checks it in full).
   Where funccache has a struct per argument types (polymorphic functions,
   RECORD arguments) only the first of the two applies, so a call site that
   keeps its `fn_extra` is routed and a fresh one is not.
