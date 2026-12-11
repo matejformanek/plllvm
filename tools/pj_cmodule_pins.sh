@@ -13,6 +13,12 @@
 #   and PL/pgSQL calls it, so its NOTICE is sent once; the function is declined
 #   (cast) rather than given a NULL with no call.  The column has the type of
 #   the variable, so that the strict input function is the only reason.
+# slot: a PL/pgSQL plugin that is loaded when plpgsql_jit has lent the slot
+#   back, before it borrows it, or after a first call that failed before
+#   PL/pgSQL set it up (slot_probe.c).  It must get every callback, whether
+#   it chains or overwrites.  One that leaves the slot empty before
+#   plpgsql_jit has learnt from a func_setup must not let compiled code run
+#   (it would call helpers that are not there).
 #
 # usage: pj_cmodule_pins.sh <pg bindir> <port> [opt level]
 set -e
@@ -30,7 +36,7 @@ command -v "$cc" >/dev/null 2>&1 ||
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for m in nout oat_deny nzin; do
+for m in nout oat_deny nzin slot_probe; do
 	$cc -fPIC -I"$("$bin/pg_config" --includedir-server)" $shlib \
 		-o "$tmp/$m.so" "$here/$m.c" 2>"$tmp/cc.log" ||
 		{ echo "pj_cmodule_pins: cannot build $m.c:" >&2; cat "$tmp/cc.log" >&2; exit 1; }
@@ -112,6 +118,55 @@ SELECT nz(9);
 SQL
 }
 
+# The functions of the slot pins.  sp_bad fails in its compile (PL/pgSQL parses
+# SQL statements only when it runs them), before PL/pgSQL sets it up.  The probe is loaded where the script says, so that its
+# _PG_init runs then.
+slot_sql() {
+	cat <<SQL
+\set VERBOSITY terse
+CREATE FUNCTION sp_f(n int) RETURNS int LANGUAGE plpgsql_jit AS \$\$
+BEGIN RETURN n + 1; END \$\$;
+CREATE FUNCTION sp_g(n int) RETURNS int LANGUAGE plpgsql AS \$\$
+DECLARE s int := 0;
+BEGIN
+  FOR i IN 1..n LOOP s := s + i; END LOOP;
+  RETURN s;
+END \$\$;
+CREATE TABLE sp_t (a int);
+INSERT INTO sp_t VALUES (1), (2);
+CREATE FUNCTION sp_rec(n int) RETURNS int LANGUAGE plpgsql_jit AS \$\$
+DECLARE r record; s int := 0;
+BEGIN
+  FOR r IN SELECT a FROM sp_t LOOP
+    UPDATE sp_t SET a = a WHERE a = r.a + n - n;
+    s := s + r.a;
+  END LOOP;
+  RETURN s;
+END \$\$;
+SET check_function_bodies = off;
+CREATE FUNCTION sp_bad() RETURNS int LANGUAGE plpgsql_jit AS \$\$ DECLARE x no_such_type; BEGIN RETURN 1; END \$\$;
+RESET check_function_bodies;
+$1
+SQL
+}
+
+probe_load="LOAD '$tmp/slot_probe.so';
+CREATE FUNCTION slot_probe(text) RETURNS int8 LANGUAGE c STRICT AS '$tmp/slot_probe.so', 'slot_probe';"
+# the probe saw every call: func_beg and func_end alike, and statements
+probe_seen="slot_probe('beg') = slot_probe('end') AND slot_probe('beg') >= 2"
+
+# $1 = name, $2 = the last line of the output, $3 = the SQL; one backend each,
+# as plpgsql_jit borrows the slot once per backend
+slot_pin() {
+	got=$(run "CREATE EXTENSION plllvm;" "$jit" "$(slot_sql "$3")" | tail -1)
+	if [ "$got" = "$2" ]; then
+		echo "pj_cmodule_pins slot $1: $2"
+	else
+		echo "pj_cmodule_pins slot $1: $got, not $2" >&2
+		rc=1
+	fi
+}
+
 jit="-c session_preload_libraries=plllvm -c plllvm.pj_opt_level=$opt"
 rc=0
 
@@ -168,5 +223,89 @@ else
 	rc=1
 fi
 
-"$bin/psql" -X -q -h /tmp -p "$port" -d postgres -c "DROP DATABASE pj_effect"
+# a probe that chains, after the first call has borrowed and given back the slot
+slot_pin chained_after "free|t|t" "SELECT sp_f(1);
+$probe_load
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT (SELECT state FROM plllvm_expr_stats()), $probe_seen,
+  (SELECT plugin_fallbacks = 2 FROM plllvm_pj_stats());"
+
+# a probe in the slot first: nothing is borrowed, and the probe sees every call
+slot_pin occupied "unused|t|t" "$probe_load
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT (SELECT state FROM plllvm_expr_stats()), $probe_seen,
+  (SELECT plugin_fallbacks = 2 FROM plllvm_pj_stats());"
+
+# a first call that fails before the setup keeps the slot lent; the take by
+# expression JIT ends the lend
+slot_pin take_ends_lend "off" "SELECT sp_bad();
+SET plllvm.expr_jit = on;
+RESET plllvm.expr_jit;
+SELECT sp_g(1);
+SELECT state FROM plllvm_expr_stats();"
+
+# the slot is lent, a probe chains plllvm, and the setup that reaches us through
+# it must not clear the slot
+slot_pin chained_while_lent "t" "SELECT sp_bad();
+$probe_load
+SELECT sp_g(1);
+SELECT slot_probe('beg') = 1 AND slot_probe('end') = 1;"
+
+# a probe that overwrites the empty slot, then plllvm takes it and chains it
+slot_pin overwritten_then_taken "active|t|t" "SELECT sp_f(1);
+SET slot_probe.overwrite = on;
+$probe_load
+SET plllvm.expr_jit = on;
+SELECT sp_g(1000);
+SELECT (SELECT state FROM plllvm_expr_stats()), (SELECT fired > 0 FROM plllvm_expr_stats()),
+  slot_probe('beg') = 1 AND slot_probe('end') = 1;"
+
+# the take chained a probe that overwrote the free slot: prev_plugin is set,
+# the slot holds our struct, and plpgsql_jit steps aside (a debugger would
+# never stop)
+slot_pin taken_prev "t|t" "SELECT sp_f(1);
+SET slot_probe.overwrite = on;
+$probe_load
+SET plllvm.expr_jit = on;
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT sp_f(1);
+SELECT slot_probe('beg') = 3, (SELECT plugin_fallbacks >= 3 FROM plllvm_pj_stats());"
+
+# a probe in the slot at the first call leaves it: nothing was learnt, so the
+# calls that follow are left to PL/pgSQL (a crash otherwise)
+slot_pin vacated "t|t" "$probe_load
+SELECT sp_rec(1);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 4 FROM plllvm_pj_stats());"
+
+# the first call fails before the setup, so the slot stays lent; a probe that
+# overwrites it leaves it, with nothing learnt
+slot_pin vacated_lent "t|t" "SELECT sp_bad();
+SET slot_probe.overwrite = on;
+$probe_load
+SELECT sp_g(3);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 1 FROM plllvm_pj_stats());"
+
+# the slot is lent, a probe chains plllvm, and it leaves: plllvm has learnt
+# paramCompile through it, but the helpers went into the probe's struct, so
+# the calls that follow are left to PL/pgSQL
+slot_pin chained_lent_left "t|t" "SELECT sp_bad();
+$probe_load
+SELECT sp_g(1);
+SELECT slot_probe('leave');
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1);
+SELECT sp_rec(1) = 3, (SELECT plugin_fallbacks >= 4 FROM plllvm_pj_stats());"
+
 exit $rc

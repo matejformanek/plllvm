@@ -11,17 +11,22 @@
  *
  * Notes:
  *
- * 1) The plugin takes the PLpgSQL_plugin slot when something needs it: at
- *    the first time plllvm.expr_jit is on, or at the first call of a
- *    plpgsql_jit function.  A slot that is occupied costs every PL/pgSQL
- *    call, and a library that only sits loaded would pay it for nothing.
- *    The previous occupant is chained: its callbacks are forwarded, and
- *    PL/pgSQL's helper pointers, which PL/pgSQL writes into the slot
- *    owner's struct only (plpgsql_estate_setup), are copied into it.  The
- *    slot is never given back, as a plugin loaded after us may hold our
- *    struct as its previous one.  A plugin that is loaded after the take
- *    and overwrites the slot without chaining removes us without notice;
+ * 1) The plugin takes the PLpgSQL_plugin slot when something needs it per
+ *    call: at the first time plllvm.expr_jit is on.  A slot that is occupied
+ *    costs every PL/pgSQL call, and a library that only sits loaded would pay
+ *    it for nothing.  The previous occupant is chained: its callbacks are
+ *    forwarded, and PL/pgSQL's helper pointers, which PL/pgSQL writes into
+ *    the slot owner's struct only (plpgsql_estate_setup), are copied into it.
+ *    This take is never undone, as a plugin loaded after us may hold our
+ *    struct as its previous one.  A plugin that is loaded after the take and
+ *    overwrites the slot without chaining removes us without notice;
  *    plllvm_expr_stats() then shows not_in_slot.
+ *
+ *    plpgsql_jit needs the helper pointers and paramCompile once, not per
+ *    call.  It borrows an empty slot at its first call and gives it back at
+ *    the first func_setup, which has taught it both.  The helpers are
+ *    addresses of static functions of PL/pgSQL and do not change.  Nothing
+ *    else is lent: with a plugin in the slot plpgsql_jit steps aside anyway.
  *
  * 2) func_setup replaces paramLI->paramCompile with a wrapper, which runs
  *    inside ExecInitExprWithParams().  On the ExprState of a simple
@@ -68,7 +73,9 @@ int64		plllvm_expr_declined = 0;
 
 static PLpgSQL_plugin **plugin_ptr = NULL;
 static PLpgSQL_plugin *prev_plugin = NULL;
-static bool taken = false;		/* true, once we are in the slot */
+static bool in_slot = false;	/* true, while we are in the slot */
+static bool lent = false;		/* true, from a borrow to the func_setup that
+								 * ends it */
 
 /* the slot owner at the last func_setup that reached us */
 static PLpgSQL_plugin *seen_owner = NULL;
@@ -187,7 +194,8 @@ plllvm_expr_jit_assign(bool newval, void *extra)
 void
 plllvm_plpgsql_take(void)
 {
-	if (taken)
+	lent = false;				/* the slot is expression JIT's now */
+	if (in_slot)
 		return;
 
 	prev_plugin = *plugin_ptr;
@@ -205,7 +213,22 @@ plllvm_plpgsql_take(void)
 	}
 
 	*plugin_ptr = &plugin;
-	taken = true;
+	in_slot = true;
+}
+
+/*
+ * Put the plugin in an empty slot until the first func_setup, for
+ * plpgsql_jit: PL/pgSQL gives its helper pointers to the slot owner only.
+ * Not into an occupied slot: plpgsql_jit steps aside for that plugin.
+ */
+void
+plllvm_plpgsql_borrow(void)
+{
+	if (in_slot || orig_compile != NULL || *plugin_ptr != NULL)
+		return;
+
+	*plugin_ptr = &plugin;
+	in_slot = lent = true;
 }
 
 /*
@@ -219,8 +242,8 @@ plllvm_plpgsql_state(void)
 {
 	PLpgSQL_plugin *owner = *plugin_ptr;
 
-	if (!taken)
-		return "unused";
+	if (!in_slot)
+		return orig_compile != NULL ? "free" : "unused";
 	if (owner == NULL || (owner != &plugin && owner != seen_owner))
 		return "not_in_slot";
 	if (paramfunc_conflict)
@@ -231,16 +254,20 @@ plllvm_plpgsql_state(void)
 /*
  * Is another plugin in the PL/pgSQL slot, or was one there before us?  Its
  * func_beg and stmt_beg do not run for compiled calls, so plpgsql_jit steps
- * aside: a debugger would never stop.  An empty slot reads as foreign, so the
- * caller takes the slot first: load_plpgsql() runs before this in the
- * handler.
+ * aside: a debugger would never stop.  An empty slot is not foreign once we
+ * have learnt what PL/pgSQL gives to the slot owner (paramCompile, and the
+ * helpers in our struct, which PL/pgSQL writes only while we own the slot):
+ * the slot was lent to us and given back.  Before that it counts as foreign,
+ * as compiled code would read helpers that are not there.
  */
 bool
 plllvm_plpgsql_foreign_plugin(void)
 {
-	Assert(taken);
 	return plllvm_debug_inject == PLLLVM_INJECT_FOREIGN_PLUGIN ||
-		*plugin_ptr != &plugin || prev_plugin != NULL;
+		prev_plugin != NULL ||
+		(*plugin_ptr != &plugin &&
+		 (*plugin_ptr != NULL || orig_compile == NULL ||
+		  plugin.eval_datum == NULL));
 }
 
 static void
@@ -249,7 +276,6 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 	PLpgSQL_plugin *owner = *plugin_ptr;
 	ParamListInfo params = estate->paramLI;
 
-	Assert(taken);
 	seen_owner = owner;
 
 	if (prev_plugin != NULL)
@@ -279,6 +305,23 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 		orig_fetch = params->paramFetch;
 	}
 
+	/*
+	 * Learnt, so nothing per call is left for us: give the slot back, unless
+	 * a plugin that chained us owns it now.  Expression JIT is off, as its
+	 * take ends a lend.
+	 */
+	if (lent)
+	{
+		lent = false;
+		Assert(!plllvm_expr_jit && prev_plugin == NULL);
+		if (owner == &plugin)
+		{
+			*plugin_ptr = NULL;
+			in_slot = false;
+		}
+		return;
+	}
+
 	/* a worker gets its own ExprStates, for one query */
 	if (!plllvm_expr_jit || paramfunc_conflict || IsParallelWorker())
 		return;
@@ -291,14 +334,16 @@ plugin_func_setup(PLpgSQL_execstate *estate, PLpgSQL_function *func)
 
 /*
  * For plpgsql_jit (plllvm_pj_rc.c): our plugin struct, in which PL/pgSQL
- * stores its functions at the setup of every execution, and its paramCompile
- * and paramFetch.  Compiled code runs only while we are alone in the slot
- * (plllvm_plpgsql_foreign_plugin()) and after an interpreted call of its
- * function, so all three are there.
+ * stores its functions at the setup of an execution, and its paramCompile
+ * and paramFetch.  Compiled code runs only while no other plugin is in the
+ * slot, and not before func_setup has taught us (both in
+ * plllvm_plpgsql_foreign_plugin()), so all three are there, also when the
+ * slot is empty: they are written once and do not change.
  */
 PLpgSQL_plugin *
 plllvm_pj_plugin(void)
 {
+	Assert(plugin.eval_datum != NULL);
 	return &plugin;
 }
 

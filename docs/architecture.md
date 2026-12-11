@@ -116,12 +116,25 @@ Only `plllvm_jit.c` and `plllvm_error.cpp` include LLVM headers.
 * `_PG_init` looks up the `PLpgSQL_plugin` rendezvous slot, and takes it if
   `plllvm.expr_jit` was already on before the load. Otherwise the slot is
   taken, once and for the session, when `plllvm.expr_jit` is first set on (an
-  assign hook) or at the first call of a `plpgsql_jit` function
-  (`load_plpgsql()`, before its foreign plugin test). The previous occupant
-  is kept; its `func_beg`, `func_end`, `stmt_beg` and `stmt_end` are
-  forwarded only if it has them; before its `func_setup` it gets
-  PL/pgSQL's helper pointers, which PL/pgSQL writes into the slot owner's
-  struct only.
+  assign hook). The previous occupant is kept; its `func_beg`, `func_end`,
+  `stmt_beg` and `stmt_end` are forwarded only if it has them; before its
+  `func_setup` it gets PL/pgSQL's helper pointers, which PL/pgSQL writes into
+  the slot owner's struct only.
+* `plpgsql_jit` needs those helper pointers and PL/pgSQL's `paramCompile`
+  once. `load_plpgsql()` borrows an empty slot (`plllvm_plpgsql_borrow()`),
+  and the first `func_setup` that comes through it gives the slot back after
+  it has stored both. No take happens, so a backend that never turns
+  `plllvm.expr_jit` on has no plugin in the slot after its first call. The
+  helpers are addresses of static functions and `paramCompile` is always
+  `plpgsql_param_compile`, so compiled code reads them from our struct while
+  the slot is empty, but only after a `func_setup` has taught us: until then an
+  empty slot counts as foreign (a plugin that took the slot first and left it
+  would otherwise let compiled code read helpers that are not there). A slot
+  with a plugin in it is not borrowed, and
+  `plllvm_plpgsql_foreign_plugin()` reads it at each call: such a plugin
+  is the reason the function is left to PL/pgSQL. The take by expression JIT
+  ends a lend; the give-back is skipped when a plugin that chained us owns
+  the slot.
 * `func_setup` (with `plllvm.expr_jit` on, not in a parallel worker)
   replaces `paramLI->paramCompile` with a wrapper. The wrapper runs inside
   `ExecInitExprWithParams()`; on the ExprState of a simple expression

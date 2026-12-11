@@ -222,11 +222,18 @@ interpreted. Each takes some tens of KiB.
 Loading the library does not touch PL/pgSQL's plugin slot (`PLpgSQL_plugin`),
 the one that debuggers and profilers use, because an occupied slot costs
 every PL/pgSQL call 59.7 to 65.0 arm64 instructions on a small function,
-plus about 4 per executed statement (EXP-018, quiet window). plllvm takes it the first time
-`plllvm.expr_jit` is set on, or at the first call of a `LANGUAGE plpgsql_jit`
-function, and keeps it for the session. `plllvm.expr_jit` has to be on
-before the PL/pgSQL function starts; the library may be loaded by `LOAD`,
-`session_preload_libraries` or `shared_preload_libraries`.
+plus about 4 per executed statement (EXP-018, quiet window). plllvm takes it
+the first time `plllvm.expr_jit` is set on, and keeps it for the session.
+`plllvm.expr_jit` has to be on before the PL/pgSQL function starts; the
+library may be loaded by `LOAD`, `session_preload_libraries` or
+`shared_preload_libraries`.
+
+A `LANGUAGE plpgsql_jit` function does not need the slot per call, only once,
+to learn what PL/pgSQL gives to the slot owner. At its first call plllvm
+borrows an empty slot and gives it back when PL/pgSQL starts the function,
+or the next one if that call fails first. A slot with a plugin in it is not
+borrowed: the function is left to PL/pgSQL, as below, also when that plugin
+later leaves the slot empty before plllvm has learnt what it needs.
 
 * A plugin loaded before the take is chained: its callbacks still run.
 * A plugin loaded after the take that chains keeps both working. One that
@@ -237,17 +244,21 @@ before the PL/pgSQL function starts; the library may be loaded by `LOAD`,
   window. After the take it does: list it before plllvm in
   `shared_preload_libraries` (or `LOAD` it first) when `plllvm.expr_jit` is on
   at the start. plpgsql_check chains and works in either order.
-* `state` is `unused` until the slot is taken, then `off`, `active`, or one
-  of the states below.
+* A plugin loaded after the slot was given back finds it empty and does not
+  chain plllvm. A `plllvm.expr_jit` turned on later takes the slot and
+  chains it.
+* `state` is `unused` until the slot is taken or lent, `free` after a lend
+  that was given back, then `off`, `active`, or one of the states below.
 * The take is never undone. A postmaster that took the slot
   (`shared_preload_libraries` with `plllvm.expr_jit = on`, or a reload that
   sets it) hands a taken slot to every backend it forks until it restarts,
   and a `SET LOCAL plllvm.expr_jit = on` that is rolled back still leaves the
-  slot taken for the session.
-* Until the take, a PL/pgSQL call pays nothing for the slot. The transaction
-  and subtransaction callbacks stay registered from the load: a function
-  with an `EXCEPTION` block, or a call that is a transaction of its own,
-  still pays for them.
+  slot taken for the session. A backend in which `plllvm.expr_jit` was never
+  turned on has no plugin in the slot after its first `plpgsql_jit` call.
+* Until the take or the lend, a PL/pgSQL call pays nothing for the slot. The
+  transaction and subtransaction callbacks stay registered from the load: a
+  function with an `EXCEPTION` block, or a call that is a transaction of its
+  own, still pays for them.
 * `state` is `declined:paramfunc` when PL/pgSQL's parameter functions are
   not what plllvm expects; expression JIT is then off for the session.
 * An expression evaluated once per transaction is never taken. Parallel
@@ -515,7 +526,7 @@ make stage cluster-start installcheck doctor cluster-stop
 | `installcheck-pj` | the `pj_` tests, written for stock PL/pgSQL's output and run with `LANGUAGE plpgsql_jit` (`PJ_LANG`): the handler off and on, with `plllvm.expr_jit` and `plllvm.expr_eager`, and `pj_guards`, `pj_array` and `pj_stats` under cache flushes |
 | `installcheck-pj-once`, `installcheck-pj-opt` | the `pj_` tests whose output comes from plllvm, in one variant, and at the highest opt level |
 | `installcheck-pj-fdw` | `pj_sql_fdw`, a foreign table of `postgres_fdw` written by a `plpgsql_jit` function, in the variants of `installcheck-pj`; skipped, with the reason, where contrib is not installed |
-| `check-pj-cmodule PLLLVM_PORT=<port>` | `tools/pj_cmodule_pins.sh`: pins that load a C module built on the spot, against `plpgsql` and `plpgsql_jit` (an output function with an effect in a `RAISE`; an object access hook that denies a function at the entry check, a stated difference). Skipped with a printed reason where no module can be built (only macOS and Linux have a recipe) |
+| `check-pj-cmodule PLLLVM_PORT=<port>` | `tools/pj_cmodule_pins.sh`: pins that load a C module built on the spot, against `plpgsql` and `plpgsql_jit` (an output function with an effect in a `RAISE`; an object access hook that denies a function at the entry check, a stated difference; a PL/pgSQL plugin that chains or overwrites the slot around the lend of `plpgsql_jit`). Skipped with a printed reason where no module can be built (only macOS and Linux have a recipe) |
 | `installcheck-plpgsql-pj PLLLVM_PORT=<port>` | the tests of `installcheck-plpgsql` without plllvm, then with `LANGUAGE plpgsql` changed to `plpgsql_jit` and the handler off and on; the results must match the first, but for the hunks of `tools/plpgsql_pj_allowed.diff` |
 | `fuzz-pj PLLLVM_PORT=<port> N=<n> NREC=<m> NELEM=<e> NSQL=<q> SEED=<s>` | `tools/pj_fuzz.py`: `N` generated functions, `NREC` recursive ones, `NELEM` of element reads and stores of arrays and `NSQL` of `PERFORM`, `SELECT INTO` and statements for SPI, `NDML` of statements that write, with DDL between the calls, run as `plpgsql` and as `plpgsql_jit` at opt level 0 and 2, values, SQLSTATEs, messages and CONTEXT compared, with role switches and `REVOKE` inside transactions; the classes of a difference are in the script's docstring; reported by seed with its program in `results-fuzz/`; not part of `verify` |
 | `check-oracle PLLLVM_PORT=<port>` | fails unless the server has assertions (`debug_assertions`), without which `plllvm.debug_inject = pj_verify_route` checks nothing; a prerequisite of `installcheck-pj`, `installcheck-pj-once` and `fuzz-pj`, which therefore need a server with assertions, not the perf profile; in `verify` |

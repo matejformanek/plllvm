@@ -23,8 +23,9 @@
  *
  * 2) A record is the expanded record of the copy of its datum.  PL/pgSQL
  *    reads it with its own functions, which it gives to a plugin: ours
- *    (plllvm_plpgsql.c), which has the slot whenever compiled code runs.  A
- *    function's first call is the interpreter's, so they are there.
+ *    (plllvm_plpgsql.c), which has the slot at the first func_setup that
+ *    teaches it; a call before that is left to PL/pgSQL
+ *    (plllvm_plpgsql_foreign_plugin()), so they are there.
  *
  * 3) A parameter list of ours that names a datum of the stand-in has hooks
  *    (plllvm_pj_list_hook()).  In the executor a record and its fields get
@@ -376,7 +377,7 @@ plllvm_pj_trig_reason(const Trigger *trigger)
  * that an unchanged NEW is the tuple it came as; rec_store() would copy.
  * Not written again: the estate and its datums (the stand-in), the
  * registration of transition tables, FOUND (a slot of the code) and the
- * plugin's func_beg (we are alone in the slot).
+ * plugin's func_beg (no other plugin is in the slot).
  */
 void
 plllvm_pj_trig_enter(PjCtx *ctx, FunctionCallInfo fcinfo)
