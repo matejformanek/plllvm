@@ -419,14 +419,16 @@ installcheck-hazard: port-ok
 #
 # PostgreSQL's PL/pgSQL tests (src/pl/plpgsql and the core plpgsql test),
 # without plllvm and then with it loaded: plllvm.expr_jit off, on, and on
-# taken at the first evaluation.  A slot taken with plllvm.expr_jit off, the
-# state of a backend that has used plpgsql_jit, is run by installcheck-plpgsql-pj
-# (the handler calls load_plpgsql() before the plpgsql_jit check), not here:
-# plain plpgsql and DO before the first pj call run untaken.  Each run must give the output of the
-# first, and with plllvm.expr_jit on a loop must have run compiled.  test_setup
-# creates a tablespace, which outlives its database, so this is for a
-# throwaway cluster only.  With plllvm in shared_preload_libraries the
-# first run has it loaded too, and compares nothing against stock PL/pgSQL.
+# taken at the first evaluation.  No run of a full suite has the slot taken
+# with plllvm.expr_jit off: plpgsql_jit lends the slot and gives it back, so
+# installcheck-plpgsql-pj runs with it free.  That state is covered by
+# expr_plugin (in installcheck), where expression JIT is set off after it took
+# the slot ("off again", and the state after RESET).  Each run must give the
+# output of the first, and with plllvm.expr_jit on a loop must have run
+# compiled.  test_setup creates a tablespace, which outlives its database, so
+# this is for a throwaway cluster only.  With plllvm in shared_preload_libraries
+# the first run has it loaded too, and compares nothing against stock
+# PL/pgSQL.
 #
 PG_BUILD ?= $(THESIS_ROOT)/code/build-jit
 PLPGSQL_TESTS = plpgsql_array plpgsql_cache plpgsql_call plpgsql_control \

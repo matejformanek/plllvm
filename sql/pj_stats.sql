@@ -67,3 +67,9 @@ SELECT count(*) = current_setting('plllvm.plpgsql_jit')::bool::int AS entries_ok
   FROM plllvm_pj_status('ps_inc(int)');
 
 DROP FUNCTION ps_inc(int);
+
+-- the slot PL/pgSQL gives to its plugin is lent for the first call and given
+-- back, unless expression JIT is on
+SELECT state = CASE WHEN current_setting('plllvm.expr_jit')::bool
+                    THEN 'active' ELSE 'free' END AS slot_ok
+  FROM plllvm_expr_stats();
